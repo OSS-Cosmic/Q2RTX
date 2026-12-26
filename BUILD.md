@@ -1,11 +1,13 @@
-# Building Quake II RTX (Linux / Docker)
+# Building Quake II RTX (Linux / Docker / macOS)
 
 Q2RTX builds with CMake. On Linux you can either build natively or build inside a
 Docker image based on the Steam Runtime "sniper" SDK — the same environment
 `.github/workflows/build.yml` uses for its Linux job, so a Docker build reproduces CI
 exactly.
 
-Windows and macOS builds are covered in the main [`readme.md`](readme.md); on Windows,
+On macOS, use [`build-macos.sh`](#build-macossh).
+
+Windows builds are covered in the main [`readme.md`](readme.md);
 [`scripts/deploy-assets.ps1`](scripts/deploy-assets.ps1) is the counterpart to
 `deploy-assets.sh` for staging and validating game assets.
 
@@ -14,20 +16,21 @@ Windows and macOS builds are covered in the main [`readme.md`](readme.md); on Wi
 ```bash
 ./build-linux.sh            # native Release build
 ./build-linux.sh --docker   # reproducible Docker build (matches CI)
+./build-macos.sh            # native Release build on macOS
 ```
 
-Both init the git submodules on first run, configure a `build/` directory at the repo
+All of them init the git submodules on first run, configure a `build/` directory at the repo
 root, build, and drop the executables in the repo root.
 
 Output:
 
 - `./q2rtx` — the client
 - `./q2rtxded` — the dedicated server
-- `baseq2/game*.so` — the game module(s)
+- `baseq2/game*.so` (`game*.dylib` on macOS) — the game module(s)
 
 The build produces only the engine. To *run* the game you also need the RTX media
 (`q2rtx_media.pkz`, `blue_noise.pkz`) and base-game `pak*.pak` files in `baseq2/`, plus a
-Vulkan-capable GPU/driver. After each build the wrapper stages those assets from an
+Vulkan-capable GPU/driver (on macOS, a Metal GPU with ray tracing). After each build the wrapper stages those assets from an
 installed copy of Quake II RTX — see [Assets / running the game](#assets--running-the-game).
 
 ## `build-linux.sh`
@@ -51,12 +54,32 @@ Examples:
 ./build-linux.sh Release --docker    # reproducible Docker build + stage assets
 ./build-linux.sh Release --clean     # wipe build/ and rebuild
 ./build-linux.sh --no-deploy         # build only, don't touch baseq2/
-./build-linux.sh Release -- -DCONFIG_VKPT_ENABLE_IMAGE_DUMPS=ON
+./build-linux.sh Release -- -DCONFIG_BUILD_SHADER_DEBUG_INFO=ON
 ```
 
 The native path uses your system compiler (and Ninja if it's installed). The `--docker`
 path builds — and, if needed, first builds — the `q2rtx-builder` image, then runs the
 build inside it with the pinned toolchain (gcc-14/g++-14, Ninja, CMake 4.1.2).
+
+## `build-macos.sh`
+
+```
+./build-macos.sh [Release|Debug] [options] [-- <extra cmake args>]
+
+  --clean             Remove build/ before configuring
+  --game-dir <path>   Quake II RTX folder to stage assets from
+  --copy              Copy staged assets instead of symlinking (~1 GB)
+  --no-deploy         Skip staging assets into baseq2/ after the build
+  -h, --help          Show help
+```
+
+It needs CMake 3.22 or newer and Xcode or its command line tools, and uses Ninja if it's
+installed. The build is Metal only, so no Vulkan SDK is needed. When the script finishes it
+warns if `baseq2/` lacks the paks or the RTX media; without `q2rtx_media.pkz` most lights are
+missing and the maps are almost black.
+
+Steam doesn't normally install Quake II RTX on macOS, so pass `--game-dir` a folder that has
+the game's `baseq2/` in it, or put `q2rtx_media.pkz` and `blue_noise.pkz` in `baseq2/` yourself.
 
 ## Docker (raw flow)
 
@@ -69,13 +92,13 @@ docker build -t q2rtx-builder .
 docker run --rm -v "$(pwd):/root/q2rtx" q2rtx-builder
 
 # Debug + extra CMake args
-docker run --rm -v "$(pwd):/root/q2rtx" q2rtx-builder Debug -DCONFIG_VKPT_ENABLE_IMAGE_DUMPS=ON
+docker run --rm -v "$(pwd):/root/q2rtx" q2rtx-builder Debug -DCONFIG_BUILD_SHADER_DEBUG_INFO=ON
 ```
 
 The image only holds the toolchain; your repo is bind-mounted at `/root/q2rtx` and built
 in place. The container runs [`docker-entrypoint.sh`](docker-entrypoint.sh), which
 configures a `build-docker/` directory with
-`-DCMAKE_BUILD_TYPE=<Release|Debug> -DCONFIG_BUILD_GLSLANG=ON` and builds with Ninja.
+`-DCMAKE_BUILD_TYPE=<Release|Debug>` and builds with Ninja.
 
 The Docker build uses its own `build-docker/` directory (separate from the native
 `build/`) so the container's gcc-14/Ninja toolchain never clashes with a host-side
@@ -103,11 +126,11 @@ without `--user` writes root-owned files; prefer the wrapper.)
 
 ```bash
 git submodule update --init --recursive
-cmake -B ./build -DCMAKE_BUILD_TYPE=Release -DCONFIG_BUILD_GLSLANG=ON
+cmake -B ./build -DCMAKE_BUILD_TYPE=Release
 cmake --build ./build -j"$(nproc)"
 ```
 
-All C/C++ dependencies (zlib, curl, SDL2, glslang, openal-soft) build statically from
+All C/C++ dependencies (zlib, curl, SDL2, openal-soft) build statically from
 the submodules under `extern/`, so the only external requirement at build time is a
 compiler toolchain, CMake (>= 3.15), and the Vulkan loader / X11 / Wayland dev libraries
 that SDL2 links against. The sniper SDK Docker image already includes all of these.
@@ -119,11 +142,11 @@ and the compiled shaders (`baseq2/shader_vkpt/`). The RTX **media** and base-gam
 are copyrighted/large and are **not** stored in git — they come from an installed copy of
 Quake II RTX (e.g. the Steam version).
 
-`build-linux.sh` stages those assets into `baseq2/` after each build via
+`build-linux.sh` and `build-macos.sh` stage those assets into `baseq2/` after each build via
 [`deploy-assets.sh`](deploy-assets.sh), which **symlinks** (default) the installed
 `baseq2/` contents into your working tree — `q2rtx_media.pkz`, `blue_noise.pkz`,
 `pak0.pak`, `players/` — while skipping the pieces you build yourself
-(`game*.so`, `shaders.pkz`). Because `q2rtx` runs from the repo root and reads `./baseq2`,
+(`game*.so`, `game*.dylib`, `shaders.pkz`). Because `q2rtx` runs from the repo root and reads `./baseq2`,
 that's all it needs to launch:
 
 ```bash
@@ -134,9 +157,10 @@ that's all it needs to launch:
 
 The installed-game path is resolved in this order:
 
-1. `--game-dir <path>` on `build-linux.sh` or `deploy-assets.sh`
+1. `--game-dir <path>` on `build-linux.sh`, `build-macos.sh` or `deploy-assets.sh`
 2. the `Q2RTX_GAME_DIRECTORY` environment variable
-3. the Steam default: `~/.local/share/Steam/steamapps/common/Quake II RTX`
+3. the Steam default: `~/.local/share/Steam/steamapps/common/Quake II RTX`, or
+   `~/Library/Application Support/Steam/steamapps/common/Quake II RTX` on macOS
 
 ### Staging assets without rebuilding
 

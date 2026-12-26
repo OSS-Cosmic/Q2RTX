@@ -17,6 +17,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 */
 
 #include "vkpt.h"
+#include "ri_host.h"
+#include "ri_pass.h"
 #include "system/system.h"
 
 enum {
@@ -24,12 +26,15 @@ enum {
 	COMPOSITE,
 	DOWNSCALE,
 
-	BLOOM_NUM_PIPELINES
+	BLOOM_NUM_PASSES
 };
 
-static VkPipeline pipelines[BLOOM_NUM_PIPELINES];
-static VkPipelineLayout pipeline_layout_blur;
-static VkPipelineLayout pipeline_layout_composite;
+static const char *const pass_entries[BLOOM_NUM_PASSES] = {
+	[BLUR] = "bloomBlur",
+	[COMPOSITE] = "bloomComposite",
+	[DOWNSCALE] = "bloomDownscale",
+};
+static vkpt_pass_t passes[BLOOM_NUM_PASSES];
 
 struct bloom_blur_push_constants {
 	float pixstep_x;
@@ -37,7 +42,7 @@ struct bloom_blur_push_constants {
 	float argument_scale;
 	float normalization_scale;
 	int num_samples;
-	int pass;
+	int direction; // 0: horizontal, 1: vertical
 };
 
 static struct bloom_blur_push_constants push_constants_hblur;
@@ -67,12 +72,12 @@ static void compute_push_constants(void)
 	push_constants_hblur.argument_scale = -1.f / (2.0 * effective_sigma * effective_sigma);
 	push_constants_hblur.normalization_scale = 1.f / (sqrtf(2 * M_PI) * effective_sigma);
 	push_constants_hblur.num_samples = roundf(effective_sigma * 4.f);
-	push_constants_hblur.pass = 0;
+	push_constants_hblur.direction = 0;
 
 	push_constants_vblur = push_constants_hblur;
 	push_constants_vblur.pixstep_x = 0.f;
 	push_constants_vblur.pixstep_y = 1.f;
-	push_constants_vblur.pass = 1;
+	push_constants_vblur.direction = 1;
 }
 void vkpt_bloom_reset()
 {
@@ -126,7 +131,7 @@ void vkpt_bloom_update(QVKUniformBuffer_t * ubo, float frame_time, bool under_wa
 	}
 }
 
-VkResult
+enum RIResult_e
 vkpt_bloom_initialize()
 {
 	cvar_bloom_enable = Cvar_Get("bloom_enable", "1", 0);
@@ -136,265 +141,94 @@ vkpt_bloom_initialize()
 	cvar_bloom_sigma_water = Cvar_Get("bloom_sigma_water", "0.037", 0);
 	cvar_bloom_intensity_water = Cvar_Get("bloom_intensity_water", "0.2", 0);
 
-	VkDescriptorSetLayout desc_set_layouts[] = {
-		qvk.desc_set_layout_ubo, qvk.desc_set_layout_textures,
-		qvk.desc_set_layout_vertex_buffer
-	};
-
-	VkPushConstantRange push_constant_range = {
-		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-		.offset     = 0,
-		.size       = sizeof(push_constants_hblur)
-	};
-
-	CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_blur,
-		.setLayoutCount         = LENGTH(desc_set_layouts),
-		.pSetLayouts            = desc_set_layouts,
-		.pushConstantRangeCount = 1,
-		.pPushConstantRanges    = &push_constant_range
-	);
-	ATTACH_LABEL_VARIABLE(pipeline_layout_blur, PIPELINE_LAYOUT);
-
-	CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_composite,
-		.setLayoutCount         = LENGTH(desc_set_layouts),
-		.pSetLayouts            = desc_set_layouts,
-	);
-	ATTACH_LABEL_VARIABLE(pipeline_layout_composite, PIPELINE_LAYOUT);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
-vkpt_bloom_destroy()
-{
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_blur, NULL);
-	pipeline_layout_blur = NULL;
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_composite, NULL);
-	pipeline_layout_composite = NULL;
-
-	return VK_SUCCESS;
-}
-
-VkResult
+enum RIResult_e
 vkpt_bloom_create_pipelines()
 {
-	VkComputePipelineCreateInfo pipeline_info[BLOOM_NUM_PIPELINES] = {
-		[BLUR] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_BLOOM_BLUR_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_blur,
-		},
-		[COMPOSITE] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_BLOOM_COMPOSITE_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_composite,
-		},
-		[DOWNSCALE] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_BLOOM_DOWNSCALE_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_composite,
-		}
-	};
-
-	_VK(vkCreateComputePipelines(qvk.device, 0, LENGTH(pipeline_info), pipeline_info, 0, pipelines));
-	return VK_SUCCESS;
+	for (int i = 0; i < BLOOM_NUM_PASSES; i++)
+		vkpt_pass_load(&passes[i], pass_entries[i]);
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_bloom_destroy_pipelines()
 {
-	for(int i = 0; i < BLOOM_NUM_PIPELINES; i++)
-		vkDestroyPipeline(qvk.device, pipelines[i], NULL);
-
-	return VK_SUCCESS;
+	for (int i = 0; i < BLOOM_NUM_PASSES; i++)
+		vkpt_pass_unload(&passes[i]);
+	return RI_SUCCESS;
 }
 
-
-#define BARRIER_COMPUTE(cmd_buf, img) \
-	do { \
-		VkImageSubresourceRange subresource_range = { \
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT, \
-			.baseMipLevel   = 0, \
-			.levelCount     = 1, \
-			.baseArrayLayer = 0, \
-			.layerCount     = 1 \
-		}; \
-		IMAGE_BARRIER(cmd_buf, \
-				.image            = img, \
-				.subresourceRange = subresource_range, \
-				.srcAccessMask    = VK_ACCESS_SHADER_WRITE_BIT, \
-				.dstAccessMask    = VK_ACCESS_SHADER_READ_BIT, \
-				.oldLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-				.newLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-		); \
-	} while(0)
-
-#define BARRIER_TO_COPY_DEST(cmd_buf, img) \
-	do { \
-		VkImageSubresourceRange subresource_range = { \
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT, \
-			.baseMipLevel   = 0, \
-			.levelCount     = 1, \
-			.baseArrayLayer = 0, \
-			.layerCount     = 1 \
-		}; \
-		IMAGE_BARRIER(cmd_buf, \
-				.image            = img, \
-				.subresourceRange = subresource_range, \
-				.srcAccessMask    = 0, \
-				.dstAccessMask    = 0, \
-				.oldLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-				.newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, \
-		); \
-	} while(0)
-
-#define BARRIER_FROM_COPY_DEST(cmd_buf, img) \
-	do { \
-		VkImageSubresourceRange subresource_range = { \
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT, \
-			.baseMipLevel   = 0, \
-			.levelCount     = 1, \
-			.baseArrayLayer = 0, \
-			.layerCount     = 1 \
-		}; \
-		IMAGE_BARRIER(cmd_buf, \
-				.image            = img, \
-				.subresourceRange = subresource_range, \
-				.srcAccessMask    = 0, \
-				.dstAccessMask    = VK_ACCESS_SHADER_READ_BIT, \
-				.oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, \
-				.newLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-		); \
-	} while(0)
-
-static void bloom_debug_show_image(VkCommandBuffer cmd_buf, int vis_img)
+static void bloom_debug_show_image(struct RICmd *cmd_buf, int vis_img)
 {
-	VkImageSubresourceLayers subresource = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.mipLevel = 0,
-		.baseArrayLayer = 0,
-		.layerCount = 1
+	struct RITexture *src = &qvk.frame_images[vis_img];
+	struct RITexture *dst = &qvk.frame_images[VKPT_IMG_TAA_OUTPUT];
+	const struct RIImageBlitDesc blit = {
+		.srcWidth = IMG_WIDTH_TAA / 4, .srcHeight = IMG_HEIGHT_TAA / 4,
+		.dstWidth = IMG_WIDTH_TAA, .dstHeight = IMG_HEIGHT_TAA,
+		.filter = RI_BLIT_FILTER_LINEAR,
 	};
 
-	VkOffset3D offset_UL = {
-		.x = 0,
-		.y = 0,
-		.z = 0
+	const struct RITextureBarrier before[] = {
+		ri_texture_barrier(src, RI_RESOURCE_STATE_GENERAL, RI_RESOURCE_STATE_COPY_SRC, RI_STAGE_COMPUTE, RI_STAGE_BLIT),
+		ri_texture_barrier(dst, RI_RESOURCE_STATE_GENERAL, RI_RESOURCE_STATE_COPY_DST, RI_STAGE_COMPUTE, RI_STAGE_BLIT),
+	};
+	const struct RITextureBarrier after[] = {
+		ri_texture_barrier(src, RI_RESOURCE_STATE_COPY_SRC, RI_RESOURCE_STATE_GENERAL, RI_STAGE_BLIT, RI_STAGE_COMPUTE),
+		ri_texture_barrier(dst, RI_RESOURCE_STATE_COPY_DST, RI_RESOURCE_STATE_GENERAL, RI_STAGE_BLIT, RI_STAGE_COMPUTE),
 	};
 
-	VkOffset3D offset_UL_input = {
-		.x = IMG_WIDTH / 4,
-		.y = IMG_HEIGHT / 4,
-		.z = 1
-	};
-
-	VkOffset3D offset_LR_input = {
-		.x = IMG_WIDTH,
-		.y = IMG_HEIGHT,
-		.z = 1
-	};
-
-	VkImageBlit blit_region = {
-		.srcSubresource = subresource,
-		.srcOffsets[0] = offset_UL,
-		.srcOffsets[1] = offset_UL_input,
-		.dstSubresource = subresource,
-		.dstOffsets[0] = offset_UL,
-		.dstOffsets[1] = offset_LR_input,
-	};
-
-	BARRIER_TO_COPY_DEST(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT]);
-
-	vkCmdBlitImage(cmd_buf,
-		qvk.images[vis_img], VK_IMAGE_LAYOUT_GENERAL,
-		qvk.images[VKPT_IMG_TAA_OUTPUT], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		1, &blit_region, VK_FILTER_LINEAR);
-
-	BARRIER_FROM_COPY_DEST(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT]);
+	ri_cmd_texture_barriers(cmd_buf, LENGTH(before), before);
+	ri_cmd_blit_image(cmd_buf, vkpt_ri_device(), src, dst, &blit);
+	ri_cmd_texture_barriers(cmd_buf, LENGTH(after), after);
 }
 
-VkResult
-vkpt_bloom_record_cmd_buffer(VkCommandBuffer cmd_buf)
+enum RIResult_e
+vkpt_bloom_record_cmd_buffer(struct RICmd *cmd_buf)
 {
-	VkExtent2D extent = qvk.extent_taa_output;
+	const vkpt_extent_t extent = qvk.extent_taa_output;
+	const uint32_t quarter_x = (extent.width / 4 + 15) / 16;
+	const uint32_t quarter_y = (extent.height / 4 + 15) / 16;
 
 	compute_push_constants();
 
-	VkDescriptorSet desc_sets[] = {
-		qvk.desc_set_ubo,
-		qvk_get_current_desc_set_textures(),
-		qvk.desc_set_vertex_buffer
-	};
+	vkpt_compute_barrier(cmd_buf);
 
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT]);
-
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[DOWNSCALE]);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_composite, 0, LENGTH(desc_sets), desc_sets, 0, 0);
-
-	vkCmdDispatch(cmd_buf,
-		(extent.width / 4 + 15) / 16,
-		(extent.height / 4 + 15) / 16,
-		1);
-
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_BLOOM_VBLUR]);
+	// TAA_OUTPUT -> BLOOM_VBLUR
+	vkpt_pass_bind(&passes[DOWNSCALE], cmd_buf, NULL, 0);
+	vkpt_pass_dispatch(cmd_buf, quarter_x, quarter_y, 1);
 
 	if(cvar_bloom_debug->integer == 1)
 	{
 		bloom_debug_show_image(cmd_buf, VKPT_IMG_BLOOM_VBLUR);
-		return VK_SUCCESS;
+		return RI_SUCCESS;
 	}
 
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_BLOOM_HBLUR]);
-
 	// apply horizontal blur from BLOOM_VBLUR -> BLOOM_HBLUR
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[BLUR]);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_blur, 0, LENGTH(desc_sets), desc_sets, 0, 0);
-
-	vkCmdPushConstants(cmd_buf, pipeline_layout_blur, VK_SHADER_STAGE_COMPUTE_BIT,
-		0, sizeof(push_constants_hblur), &push_constants_hblur);
-	vkCmdDispatch(cmd_buf,
-		(extent.width / 4 + 15) / 16,
-		(extent.height / 4 + 15) / 16,
-		1);
-
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_BLOOM_HBLUR]);
+	vkpt_pass_bind(&passes[BLUR], cmd_buf, NULL, 0);
+	vkpt_pass_push_constants(&passes[BLUR], cmd_buf, &push_constants_hblur, sizeof(push_constants_hblur));
+	vkpt_pass_dispatch(cmd_buf, quarter_x, quarter_y, 1);
 
 	if(cvar_bloom_debug->integer == 2)
 	{
 		bloom_debug_show_image(cmd_buf, VKPT_IMG_BLOOM_HBLUR);
-		return VK_SUCCESS;
+		return RI_SUCCESS;
 	}
 
 	// vertical blur from BLOOM_HBLUR -> BLOOM_VBLUR
-	vkCmdPushConstants(cmd_buf, pipeline_layout_blur, VK_SHADER_STAGE_COMPUTE_BIT,
-		0, sizeof(push_constants_vblur), &push_constants_vblur);
-	vkCmdDispatch(cmd_buf,
-		(extent.width / 4 + 15) / 16,
-		(extent.height / 4 + 15) / 16,
-		1);
-
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_BLOOM_VBLUR]);
+	vkpt_pass_push_constants(&passes[BLUR], cmd_buf, &push_constants_vblur, sizeof(push_constants_vblur));
+	vkpt_pass_dispatch(cmd_buf, quarter_x, quarter_y, 1);
 
 	if(cvar_bloom_debug->integer == 3)
 	{
 		bloom_debug_show_image(cmd_buf, VKPT_IMG_BLOOM_VBLUR);
-		return VK_SUCCESS;
+		return RI_SUCCESS;
 	}
 
 	// composite bloom into TAA_OUTPUT
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[COMPOSITE]);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_composite, 0, LENGTH(desc_sets), desc_sets, 0, 0);
-	vkCmdDispatch(cmd_buf,
-		(extent.width + 15) / 16,
-		(extent.height + 15) / 16,
-		1);
+	vkpt_pass_bind(&passes[COMPOSITE], cmd_buf, NULL, 0);
+	vkpt_pass_dispatch(cmd_buf, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);
 
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_BLOOM_VBLUR]);
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT]);
-
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }

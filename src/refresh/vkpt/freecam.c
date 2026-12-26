@@ -170,13 +170,13 @@ void vkpt_freecam_update(float frame_time)
 		if (freecam_player_model != CL_PLAYER_MODEL_DISABLED && cl_player_model->integer != CL_PLAYER_MODEL_THIRD_PERSON)
 			Cvar_SetByVar(cl_player_model, va("%d", CL_PLAYER_MODEL_THIRD_PERSON), FROM_CODE);
 
-		vkpt_reset_accumulation();
+		vkpt_reset_history();
 	}
 
 	if (freecam_zoom != prev_zoom)
 	{
 		// zoom doesn't reset the player model, but does reset the accumulation
-		vkpt_reset_accumulation();
+		vkpt_reset_history();
 	}
 }
 

@@ -22,13 +22,16 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "vk_util.h"
 #include "color.h"
 #include "conversion.h"
+#include "ri_host.h"
+#include "ri_barrier.h"
+#include "ri_command.h"
 
 #define TR_PARTICLE_MAX_NUM    MAX_PARTICLES
 #define TR_BEAM_MAX_NUM        MAX_ENTITIES
 #define TR_SPRITE_MAX_NUM      MAX_ENTITIES
 #define TR_VERTEX_MAX_NUM      ((TR_PARTICLE_MAX_NUM + TR_SPRITE_MAX_NUM) * 4)
 #define TR_INDEX_MAX_NUM       ((TR_PARTICLE_MAX_NUM + TR_SPRITE_MAX_NUM) * 6)
-#define TR_BEAM_AABB_SIZE      sizeof(VkAabbPositionsKHR)
+#define TR_BEAM_AABB_SIZE      sizeof(struct RIAccelAabb)
 #define TR_POSITION_SIZE       (3 * sizeof(float))
 #define TR_COLOR_SIZE          (4 * sizeof(float))
 #define TR_BEAM_INTERSECT_SIZE (12 * sizeof(float))
@@ -54,7 +57,6 @@ struct
 	unsigned int sprite_num;
 	unsigned int host_frame_index;
 	unsigned int host_buffered_frame_num;
-	char* mapped_host_buffer;
 	char* host_buffer_shadow;
 	BufferResource_t vertex_buffer;
 	BufferResource_t index_buffer;
@@ -63,26 +65,18 @@ struct
 	BufferResource_t beam_color_buffer;
 	BufferResource_t sprite_info_buffer;
 	BufferResource_t beam_intersect_buffer;
-	VkBufferView particle_color_buffer_view;
-	VkBufferView beam_color_buffer_view;
-	VkBufferView sprite_info_buffer_view;
-	VkBufferView beam_intersect_buffer_view;
-	VkBuffer host_buffer;
-	VkDeviceMemory host_buffer_memory;
-	VkBufferMemoryBarrier transfer_barriers[6];
+	BufferResource_t host_buffer;
 } transparency;
 
 // initialization
 static void create_buffers(void);
-static bool allocate_and_bind_memory_to_buffers(void);
-static void create_buffer_views(void);
 static void fill_index_buffer(void);
 
 // update
 static void write_particle_geometry(const float* view_matrix, const particle_t* particles, int particle_num);
 static void write_beam_geometry(const entity_t* entities, int entity_num);
 static void write_sprite_geometry(const float* view_matrix, const entity_t* entities, int entity_num);
-static void upload_geometry(VkCommandBuffer command_buffer);
+static void upload_geometry(struct RICmd *command_buffer);
 
 cvar_t* cvar_pt_particle_size = NULL;
 cvar_t* cvar_pt_beam_width = NULL;
@@ -130,10 +124,8 @@ bool initialize_transparency()
 
 	create_buffers();
 
-	if (allocate_and_bind_memory_to_buffers() != VK_TRUE)
-		return false;
+	transparency.host_buffer_shadow = Z_Mallocz(transparency.host_frame_size);
 
-	create_buffer_views();
 	fill_index_buffer();
 
 	return true;
@@ -141,10 +133,6 @@ bool initialize_transparency()
 
 void destroy_transparency()
 {
-	vkDestroyBufferView(qvk.device, transparency.particle_color_buffer_view, NULL);
-	vkDestroyBufferView(qvk.device, transparency.beam_color_buffer_view, NULL);
-	vkDestroyBufferView(qvk.device, transparency.sprite_info_buffer_view, NULL);
-	vkDestroyBufferView(qvk.device, transparency.beam_intersect_buffer_view, NULL);
 	buffer_destroy(&transparency.vertex_buffer);
 	buffer_destroy(&transparency.index_buffer);
 	buffer_destroy(&transparency.beam_aabb_buffer);
@@ -153,8 +141,7 @@ void destroy_transparency()
 	buffer_destroy(&transparency.sprite_info_buffer);
 	buffer_destroy(&transparency.beam_intersect_buffer);
 
-	vkDestroyBuffer(qvk.device, transparency.host_buffer, NULL);
-	vkFreeMemory(qvk.device, transparency.host_buffer_memory, NULL);
+	buffer_destroy(&transparency.host_buffer);
 
 	if (transparency.host_buffer_shadow)
 	{
@@ -162,7 +149,7 @@ void destroy_transparency()
 	}
 }
 
-void update_transparency(VkCommandBuffer command_buffer, const float* view_matrix,
+void update_transparency(struct RICmd *command_buffer, const float* view_matrix,
 	const particle_t* particles, int particle_num, const entity_t* entities, int entity_num)
 {
 	transparency.host_frame_index = (transparency.host_frame_index + 1) % transparency.host_buffered_frame_num;
@@ -257,25 +244,10 @@ void vkpt_get_beam_aabb_buffer(
 	*num_aabbs = transparency.beam_num;
 }
 
-VkBufferView get_transparency_particle_color_buffer_view()
-{
-	return transparency.particle_color_buffer_view;
-}
-
-VkBufferView get_transparency_beam_color_buffer_view()
-{
-	return transparency.beam_color_buffer_view;
-}
-
-VkBufferView get_transparency_sprite_info_buffer_view()
-{
-	return transparency.sprite_info_buffer_view;
-}
-
-VkBufferView get_transparency_beam_intersect_buffer_view()
-{
-	return transparency.beam_intersect_buffer_view;
-}
+BufferResource_t* vkpt_get_particle_color_buffer(void) { return &transparency.particle_color_buffer; }
+BufferResource_t* vkpt_get_beam_color_buffer(void) { return &transparency.beam_color_buffer; }
+BufferResource_t* vkpt_get_beam_intersect_buffer(void) { return &transparency.beam_intersect_buffer; }
+BufferResource_t* vkpt_get_sprite_info_buffer(void) { return &transparency.sprite_info_buffer; }
 
 void get_transparency_counts(int* particle_num, int* beam_num, int* sprite_num)
 {
@@ -356,7 +328,7 @@ static void write_beam_geometry(const entity_t* entities, int entity_num)
 	const size_t beam_aabb_offset = transparency.beam_aabb_host_offset;
 
 	// TODO: use better alignment?
-	VkAabbPositionsKHR* aabb_positions = (VkAabbPositionsKHR*)(transparency.host_buffer_shadow + beam_aabb_offset);
+	struct RIAccelAabb* aabb_positions = (struct RIAccelAabb*)(transparency.host_buffer_shadow + beam_aabb_offset);
 	uint32_t* beam_infos = (uint32_t*)(transparency.host_buffer_shadow + transparency.beam_intersect_host_offset);
 	float* beam_colors = (float*)(transparency.host_buffer_shadow + transparency.beam_color_host_offset);
 
@@ -698,237 +670,73 @@ static void write_sprite_geometry(const float* view_matrix, const entity_t* enti
 	}
 }
 
-static void upload_geometry(VkCommandBuffer command_buffer)
+static void upload_geometry(struct RICmd *command_buffer)
 {
 	transparency.sprite_vertex_device_offset = transparency.particle_num * 4 * TR_POSITION_SIZE;
 
     const size_t host_buffer_offset = transparency.host_frame_index * transparency.host_frame_size;
 
 	assert(transparency.current_upload_size > 0);
-	memcpy(transparency.mapped_host_buffer + host_buffer_offset, transparency.host_buffer_shadow, transparency.current_upload_size);
+	memcpy((char*)buffer_map(&transparency.host_buffer) + host_buffer_offset, transparency.host_buffer_shadow, transparency.current_upload_size);
+	buffer_unmap(&transparency.host_buffer);
 	transparency.current_upload_size = 0;
 
-	const VkBufferCopy vertices = {
-		.srcOffset = host_buffer_offset + transparency.vertex_position_host_offset,
-		.dstOffset = 0,
-		.size = (transparency.particle_num + transparency.sprite_num) * 4 * TR_POSITION_SIZE
+	const struct {
+		BufferResource_t* buffer;
+		size_t host_offset;
+		size_t size;
+	} uploads[] = {
+		{ &transparency.vertex_buffer, transparency.vertex_position_host_offset,
+			(transparency.particle_num + transparency.sprite_num) * 4 * TR_POSITION_SIZE },
+		{ &transparency.beam_aabb_buffer, transparency.beam_aabb_host_offset, transparency.beam_num * TR_BEAM_AABB_SIZE },
+		{ &transparency.particle_color_buffer, transparency.particle_color_host_offset, transparency.particle_num * TR_COLOR_SIZE },
+		{ &transparency.beam_color_buffer, transparency.beam_color_host_offset, transparency.beam_num * TR_COLOR_SIZE },
+		{ &transparency.sprite_info_buffer, transparency.sprite_info_host_offset, transparency.sprite_num * TR_SPRITE_INFO_SIZE },
+		{ &transparency.beam_intersect_buffer, transparency.beam_intersect_host_offset, transparency.beam_num * TR_BEAM_INTERSECT_SIZE },
 	};
 
-	const VkBufferCopy beam_aabbs = {
-		.srcOffset = host_buffer_offset + transparency.beam_aabb_host_offset,
-		.dstOffset = 0,
-		.size = transparency.beam_num * TR_BEAM_AABB_SIZE
-	};
-
-	const VkBufferCopy particle_colors = {
-		.srcOffset = host_buffer_offset + transparency.particle_color_host_offset,
-		.dstOffset = 0,
-		.size = transparency.particle_num * TR_COLOR_SIZE
-	};
-
-	const VkBufferCopy beam_colors = {
-		.srcOffset = host_buffer_offset + transparency.beam_color_host_offset,
-		.dstOffset = 0,
-		.size = transparency.beam_num * TR_COLOR_SIZE
-	};
-
-	const VkBufferCopy sprite_infos = {
-		.srcOffset = host_buffer_offset + transparency.sprite_info_host_offset,
-		.dstOffset = 0,
-		.size = transparency.sprite_num * TR_SPRITE_INFO_SIZE
-	};
-
-	const VkBufferCopy beam_intersect = {
-		.srcOffset = host_buffer_offset + transparency.beam_intersect_host_offset,
-		.dstOffset = 0,
-		.size = transparency.beam_num * TR_BEAM_INTERSECT_SIZE
-	};
-
-	if (vertices.size)
-		vkCmdCopyBuffer(command_buffer, transparency.host_buffer, transparency.vertex_buffer.buffer,
-			1, &vertices);
-	
-	if (beam_aabbs.size)
-		vkCmdCopyBuffer(command_buffer, transparency.host_buffer, transparency.beam_aabb_buffer.buffer,
-			1, &beam_aabbs);
-
-	if (particle_colors.size)
-		vkCmdCopyBuffer(command_buffer, transparency.host_buffer, transparency.particle_color_buffer.buffer,
-			1, &particle_colors);
-
-	if (beam_colors.size)
-		vkCmdCopyBuffer(command_buffer, transparency.host_buffer, transparency.beam_color_buffer.buffer,
-			1, &beam_colors);
-
-	if (sprite_infos.size)
-		vkCmdCopyBuffer(command_buffer, transparency.host_buffer, transparency.sprite_info_buffer.buffer,
-			1, &sprite_infos);
-
-	if (beam_intersect.size)
-		vkCmdCopyBuffer(command_buffer, transparency.host_buffer, transparency.beam_intersect_buffer.buffer,
-			1, &beam_intersect);
-
-	for (size_t i = 0; i < LENGTH(transparency.transfer_barriers); i++)
+	for (int i = 0; i < LENGTH(uploads); i++)
 	{
-		transparency.transfer_barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-		transparency.transfer_barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		transparency.transfer_barriers[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-		transparency.transfer_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		transparency.transfer_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		if (uploads[i].size)
+			ri_cmd_copy_buffer(command_buffer, vkpt_ri_device(), &transparency.host_buffer.ri,
+				host_buffer_offset + uploads[i].host_offset, &uploads[i].buffer->ri, 0, uploads[i].size);
 	}
 
-	transparency.transfer_barriers[0].buffer = transparency.vertex_buffer.buffer;
-	transparency.transfer_barriers[0].size = vertices.size;
-	transparency.transfer_barriers[1].buffer = transparency.particle_color_buffer.buffer;
-	transparency.transfer_barriers[1].size = particle_colors.size;
-	transparency.transfer_barriers[2].buffer = transparency.beam_color_buffer.buffer;
-	transparency.transfer_barriers[2].size = beam_colors.size;
-	transparency.transfer_barriers[3].buffer = transparency.sprite_info_buffer.buffer;
-	transparency.transfer_barriers[3].size = sprite_infos.size;
-	transparency.transfer_barriers[4].buffer = transparency.beam_aabb_buffer.buffer;
-	transparency.transfer_barriers[4].size = beam_aabbs.size;
-	transparency.transfer_barriers[5].buffer = transparency.beam_intersect_buffer.buffer;
-	transparency.transfer_barriers[5].size = beam_intersect.size;
+	ri_cmd_memory_barrier(command_buffer, ri_memory_barrier(RI_RESOURCE_STATE_COPY_DST,
+		RI_RESOURCE_STATE_ACCEL_BUILD_INPUT | RI_RESOURCE_STATE_STORAGE_READ,
+		RI_STAGE_COPY, RI_STAGE_ACCEL_BUILD | RI_STAGE_COMPUTE));
 }
-
 
 static void create_buffers(void)
 {
-	const VkBufferCreateInfo host_buffer_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = transparency.host_buffered_frame_num * transparency.host_frame_size,
-		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+	const uint32_t build_input = RI_BUFFER_USAGE_TRANSFER_DST |
+		RI_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPT | RI_BUFFER_USAGE_DEVICE_ADDRESS;
+	const uint32_t shader_input = RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE;
+
+	const struct {
+		BufferResource_t* buffer;
+		size_t size;
+		uint32_t usage;
+		const char* name;
+	} infos[] = {
+		{ &transparency.vertex_buffer, TR_VERTEX_MAX_NUM * TR_POSITION_SIZE, build_input, "transparency vertex buffer" },
+		{ &transparency.beam_aabb_buffer, TR_BEAM_MAX_NUM * TR_BEAM_AABB_SIZE, build_input, "transparency beam aabb buffer" },
+		{ &transparency.index_buffer, TR_INDEX_MAX_NUM * sizeof(uint16_t), build_input, "transparency index buffer" },
+		{ &transparency.particle_color_buffer, TR_PARTICLE_MAX_NUM * TR_COLOR_SIZE, shader_input, "transparency particle color buffer" },
+		{ &transparency.beam_color_buffer, TR_BEAM_MAX_NUM * TR_COLOR_SIZE, shader_input, "transparency beam color buffer" },
+		{ &transparency.sprite_info_buffer, TR_SPRITE_MAX_NUM * TR_SPRITE_INFO_SIZE, shader_input, "transparency sprite info buffer" },
+		{ &transparency.beam_intersect_buffer, TR_BEAM_MAX_NUM * TR_BEAM_INTERSECT_SIZE, shader_input, "transparency beam intersect buffer" },
 	};
 
-	_VK(vkCreateBuffer(qvk.device, &host_buffer_info, NULL, &transparency.host_buffer));
+	for (int i = 0; i < LENGTH(infos); i++)
+	{
+		RI_CHECK(buffer_create(infos[i].buffer, infos[i].size, infos[i].usage, RI_MEMORY_DEVICE));
+		buffer_attach_name(infos[i].buffer, infos[i].name);
+	}
 
-	buffer_create(
-		&transparency.vertex_buffer, 
-		TR_VERTEX_MAX_NUM * sizeof(vec3_t),
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency vertex buffer");
-
-	buffer_create(
-		&transparency.beam_aabb_buffer,
-		TR_BEAM_MAX_NUM * sizeof(VkAabbPositionsKHR),
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency beam aabb buffer");
-
-	buffer_create(
-		&transparency.index_buffer,
-		TR_INDEX_MAX_NUM * sizeof(uint16_t),
-		VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency index buffer");
-
-	buffer_create(
-		&transparency.particle_color_buffer,
-		TR_PARTICLE_MAX_NUM * TR_COLOR_SIZE,
-		VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency particle color buffer");
-
-	buffer_create(
-		&transparency.beam_color_buffer,
-		TR_BEAM_MAX_NUM * TR_COLOR_SIZE,
-		VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency beam color buffer");
-
-	buffer_create(
-		&transparency.sprite_info_buffer,
-		TR_SPRITE_MAX_NUM * TR_SPRITE_INFO_SIZE,
-		VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency sprite info buffer");
-
-	buffer_create(
-		&transparency.beam_intersect_buffer,
-		TR_BEAM_MAX_NUM * TR_BEAM_INTERSECT_SIZE,
-		VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	buffer_attach_name(&transparency.vertex_buffer, "transparency beam intersect buffer");
-}
-
-static bool allocate_and_bind_memory_to_buffers(void)
-{
-	VkMemoryRequirements host_buffer_requirements;
-	vkGetBufferMemoryRequirements(qvk.device, transparency.host_buffer, &host_buffer_requirements);
-
-	const VkMemoryPropertyFlags host_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-
-	const uint32_t host_memory_type = get_memory_type(host_buffer_requirements.memoryTypeBits, host_flags);
-
-	const VkMemoryAllocateInfo host_memory_allocate_info = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.allocationSize = host_buffer_requirements.size,
-		.memoryTypeIndex = host_memory_type
-	};
-
-	_VK(vkAllocateMemory(qvk.device, &host_memory_allocate_info, NULL, &transparency.host_buffer_memory));
-
-	VkBindBufferMemoryInfo bindings[1] = { 0 };
-
-	bindings[0].sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
-	bindings[0].buffer = transparency.host_buffer;
-	bindings[0].memory = transparency.host_buffer_memory;
-	bindings[0].memoryOffset = 0;
-
-	_VK(vkBindBufferMemory2(qvk.device, LENGTH(bindings), bindings));
-
-	const size_t host_buffer_size = transparency.host_buffered_frame_num * transparency.host_frame_size;
-
-	_VK(vkMapMemory(qvk.device, transparency.host_buffer_memory, 0, host_buffer_size, 0,
-		(void**)&transparency.mapped_host_buffer));
-
-	transparency.host_buffer_shadow = Z_Mallocz(transparency.host_frame_size);
-	
-	return true;
-}
-
-static void create_buffer_views(void)
-{
-	const VkBufferViewCreateInfo particle_color_view_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-		.buffer = transparency.particle_color_buffer.buffer,
-		.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-		.range = TR_PARTICLE_MAX_NUM * TR_COLOR_SIZE
-	};
-
-	const VkBufferViewCreateInfo beam_color_view_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-		.buffer = transparency.beam_color_buffer.buffer,
-		.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-		.range = TR_BEAM_MAX_NUM * TR_COLOR_SIZE
-	};
-
-	const VkBufferViewCreateInfo sprite_info_view_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-		.buffer = transparency.sprite_info_buffer.buffer,
-		.format = VK_FORMAT_R32G32_UINT,
-		.range = TR_SPRITE_MAX_NUM * TR_SPRITE_INFO_SIZE
-	};
-
-	const VkBufferViewCreateInfo beam_intersect_view_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-		.buffer = transparency.beam_intersect_buffer.buffer,
-		.format = VK_FORMAT_R32G32B32A32_UINT,
-		.range = TR_BEAM_MAX_NUM * TR_BEAM_INTERSECT_SIZE
-	};
-
-	_VK(vkCreateBufferView(qvk.device, &particle_color_view_info, NULL,
-		&transparency.particle_color_buffer_view));
-
-	_VK(vkCreateBufferView(qvk.device, &beam_color_view_info, NULL,
-		&transparency.beam_color_buffer_view));
-
-	_VK(vkCreateBufferView(qvk.device, &sprite_info_view_info, NULL,
-		&transparency.sprite_info_buffer_view));
-
-	_VK(vkCreateBufferView(qvk.device, &beam_intersect_view_info, NULL,
-		&transparency.beam_intersect_buffer_view));
+	RI_CHECK(buffer_create(&transparency.host_buffer, transparency.host_buffer_size, RI_BUFFER_USAGE_TRANSFER_SRC,
+		RI_MEMORY_HOST_UPLOAD));
+	buffer_attach_name(&transparency.host_buffer, "transparency staging buffer");
 }
 
 static void fill_index_buffer(void)
@@ -948,42 +756,16 @@ static void fill_index_buffer(void)
 		quad[5] = base_vertex + 0;
 	}
 
-	memcpy(transparency.mapped_host_buffer, transparency.host_buffer_shadow, sizeof(uint16_t) * TR_INDEX_MAX_NUM);
+	const size_t size = sizeof(uint16_t) * TR_INDEX_MAX_NUM;
+	memcpy(buffer_map(&transparency.host_buffer), transparency.host_buffer_shadow, size);
+	buffer_unmap(&transparency.host_buffer);
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_transfer);
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-	const VkBufferMemoryBarrier pre_barrier = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.buffer = transparency.index_buffer.buffer,
-		.size = VK_WHOLE_SIZE
-	};
+	ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &transparency.host_buffer.ri, 0, &transparency.index_buffer.ri, 0, size);
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(&transparency.index_buffer.ri, RI_RESOURCE_STATE_COPY_DST,
+		RI_RESOURCE_STATE_ACCEL_BUILD_INPUT, RI_STAGE_COPY, RI_STAGE_ACCEL_BUILD));
 
-	vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		0, 0, NULL, 1, &pre_barrier, 0, NULL);
-
-	const VkBufferCopy region = {
-		.size = TR_INDEX_MAX_NUM * sizeof(uint16_t)
-	};
-
-	vkCmdCopyBuffer(cmd_buf, transparency.host_buffer, transparency.index_buffer.buffer, 1, &region);
-
-	const VkBufferMemoryBarrier post_barrier = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.buffer = transparency.index_buffer.buffer,
-		.size = VK_WHOLE_SIZE
-	};
-
-	vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		0, 0, NULL, 1, &post_barrier, 0, NULL);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_transfer, true);
-	vkpt_wait_idle(qvk.queue_transfer, &qvk.cmd_buffers_transfer);
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
+	vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
 }

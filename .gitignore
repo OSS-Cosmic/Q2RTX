@@ -6,6 +6,7 @@
 q2rtx
 q2rtxded
 game*.so
+game*.dylib
 *.swp
 build*/
 CMakeCache.txt

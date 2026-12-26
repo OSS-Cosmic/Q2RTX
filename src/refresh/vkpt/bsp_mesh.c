@@ -1672,6 +1672,54 @@ light_affects_cluster(light_poly_t* light, const aabb_t* aabb)
 	return true;
 }
 
+// The most a light can give anywhere in a cluster, roughly: its power over the
+// squared distance to the cluster's box, no nearer than the light is large.
+static float
+light_strength_in_cluster(const light_poly_t* light, const aabb_t* aabb)
+{
+	const float* v0 = light->positions + 0;
+	const float* v1 = light->positions + 3;
+	const float* v2 = light->positions + 6;
+
+	vec3_t e1, e2, normal;
+	VectorSubtract(v1, v0, e1);
+	VectorSubtract(v2, v0, e2);
+	CrossProduct(e1, e2, normal);
+	float area = 0.5f * VectorLength(normal);
+
+	float distance2 = 0.f;
+	for (int axis = 0; axis < 3; axis++)
+	{
+		float lo = min(v0[axis], min(v1[axis], v2[axis]));
+		float hi = max(v0[axis], max(v1[axis], v2[axis]));
+		float gap = max(0.f, max(aabb->mins[axis] - hi, lo - aabb->maxs[axis]));
+		distance2 += gap * gap;
+	}
+
+	// Sky portals (negative color) get the sky's light, which is not known here.
+	float brightness = light->color[0] < 0.f ? 1.f
+		: 0.2126f * light->color[0] + 0.7152f * light->color[1] + 0.0722f * light->color[2];
+	if (light->material)
+		brightness *= light->color[0] < 0.f ? 1.f : light->material->emissive_factor;
+
+	return brightness * area / max(distance2, max(area, 1.f));
+}
+
+typedef struct {
+	float strength;
+	int light;
+} cluster_light_t;
+
+static int
+compare_cluster_lights(const void* a, const void* b)
+{
+	const cluster_light_t* la = a;
+	const cluster_light_t* lb = b;
+	if (la->strength != lb->strength)
+		return la->strength < lb->strength ? 1 : -1;
+	return la->light - lb->light;
+}
+
 static void
 collect_cluster_lights(bsp_mesh_t *wm, bsp_t *bsp)
 {
@@ -1705,6 +1753,25 @@ collect_cluster_lights(bsp_mesh_t *wm, bsp_t *bsp)
 		FOREACH_BIT_END
 	}
 
+	// Strongest first: slang/RC/RcDirect.cs.slang shades the head of a list
+	// exactly and samples the remainder.
+
+	cluster_light_t* order = Z_Malloc(MAX_LIGHTS_PER_CLUSTER * sizeof(*order));
+	for (int cluster = 0; cluster < wm->num_clusters; cluster++)
+	{
+		int* lights = cluster_lights + cluster * MAX_LIGHTS_PER_CLUSTER;
+		int count = cluster_light_counts[cluster];
+		for (int i = 0; i < count; i++)
+		{
+			order[i].light = lights[i];
+			order[i].strength = light_strength_in_cluster(wm->light_polys + lights[i], wm->cluster_aabbs + cluster);
+		}
+		qsort(order, count, sizeof(*order), compare_cluster_lights);
+		for (int i = 0; i < count; i++)
+			lights[i] = order[i].light;
+	}
+	Z_Free(order);
+
 	// Count the total number of cluster <-> light relations to allocate memory
 
 	wm->num_cluster_lights = 0;
@@ -1733,6 +1800,22 @@ collect_cluster_lights(bsp_mesh_t *wm, bsp_t *bsp)
 		list_offset += count;
 	}
 	wm->cluster_light_offsets[wm->num_clusters] = list_offset;
+
+	// How many lights the direct lighting has to choose from (slang/RC/RcDirect.cs.slang).
+	{
+		int lit = 0, longest = 0, over[3] = { 0 };
+		for (int cluster = 0; cluster < wm->num_clusters; cluster++)
+		{
+			int count = cluster_light_counts[cluster];
+			lit += count > 0;
+			longest = max(longest, count);
+			over[0] += count > 32;
+			over[1] += count > 64;
+			over[2] += count > 128;
+		}
+		Com_Printf("Polygon lights: %d; per lit cluster %.1f on average, %d at most; of %d clusters %d see over 32, %d over 64, %d over 128\n",
+			wm->num_light_polys, lit ? (float)list_offset / lit : 0.f, longest, wm->num_clusters, over[0], over[1], over[2]);
+	}
 
 	Z_Free(cluster_lights);
 	Z_Free(cluster_light_counts);

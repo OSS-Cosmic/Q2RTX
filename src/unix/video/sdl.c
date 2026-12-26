@@ -35,7 +35,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "system/system.h"
 #include "../res/q2pro.xbm"
 #include <SDL2/SDL.h>
+#ifndef RI_NO_VULKAN
 #include <SDL2/SDL_vulkan.h>
+#endif
+#include <SDL2/SDL_metal.h>
 
 #ifdef _WINDOWS
 #include <ShellScalingAPI.h>
@@ -59,6 +62,7 @@ static struct {
 
     bool            wayland;
     int             focus_hack;
+    SDL_MetalView   metal_view;
 } sdl;
 
 extern cvar_t* vid_display;
@@ -67,6 +71,50 @@ extern cvar_t* vid_displaylist;
 SDL_Window* get_sdl_window(void)
 {
     return sdl.window;
+}
+
+// The CAMetalLayer of a window created for GAPI_METAL, NULL otherwise.
+void *get_sdl_metal_layer(void)
+{
+    return sdl.metal_view ? SDL_Metal_GetLayer(sdl.metal_view) : NULL;
+}
+
+#ifndef RI_NO_VULKAN
+// The instance extensions a Vulkan surface of the window needs. NULL `names` asks for the
+// count only.
+bool get_sdl_vulkan_extensions(const char **names, unsigned *count)
+{
+    return SDL_Vulkan_GetInstanceExtensions(sdl.window, count, names);
+}
+
+// Makes a Vulkan surface for a window created for GAPI_VULKAN. The handles are opaque
+// here: a VkInstance, and a VkSurfaceKHR that goes into `surface`.
+bool create_sdl_vulkan_surface(void *instance, uint64_t *surface)
+{
+    SDL_vulkanSurface handle;
+    if (!SDL_Vulkan_CreateSurface(sdl.window, (SDL_vulkanInstance)instance, &handle)) {
+        Com_EPrintf("SDL2 could not create a surface: %s\n", SDL_GetError());
+        return false;
+    }
+    *surface = 0;
+    memcpy(surface, &handle, sizeof(handle));
+    return true;
+}
+#endif
+
+// Size of the window's framebuffer in pixels, whichever API it was created for.
+void get_sdl_drawable_size(int *width, int *height)
+{
+    Uint32 flags = SDL_GetWindowFlags(sdl.window);
+#ifndef RI_NO_VULKAN
+    if (flags & SDL_WINDOW_VULKAN)
+        SDL_Vulkan_GetDrawableSize(sdl.window, width, height);
+    else
+#endif
+    if (flags & SDL_WINDOW_METAL)
+        SDL_Metal_GetDrawableSize(sdl.window, width, height);
+    else
+        SDL_GL_GetDrawableSize(sdl.window, width, height);
 }
 
 /*
@@ -137,10 +185,7 @@ static void mode_changed(void)
     SDL_GetWindowSize(sdl.window, &sdl.win_width, &sdl.win_height);
 
     Uint32 flags = SDL_GetWindowFlags(sdl.window);
-    if (flags & SDL_WINDOW_VULKAN)
-        SDL_Vulkan_GetDrawableSize(sdl.window, &sdl.width, &sdl.height);
-    else
-        SDL_GL_GetDrawableSize(sdl.window, &sdl.width, &sdl.height);
+    get_sdl_drawable_size(&sdl.width, &sdl.height);
 
     if (flags & SDL_WINDOW_FULLSCREEN)
         sdl.flags |= QVF_FULLSCREEN;
@@ -325,6 +370,9 @@ static void sdl_shutdown(void)
         SDL_GL_DeleteContext(sdl.context);
 #endif
 
+    if (sdl.metal_view)
+        SDL_Metal_DestroyView(sdl.metal_view);
+
     if (sdl.window)
         SDL_DestroyWindow(sdl.window);
 
@@ -358,15 +406,30 @@ static bool init(graphics_api_t api)
 		rc.y = SDL_WINDOWPOS_UNDEFINED;
 	}
 
+#ifndef RI_NO_VULKAN
 	if (api == GAPI_VULKAN)
 	{
 		flags |= SDL_WINDOW_VULKAN;
+	}
+	else
+#endif
+	if (api == GAPI_METAL)
+	{
+		flags |= SDL_WINDOW_METAL;
 	}
 
 	sdl.window = SDL_CreateWindow(PRODUCT, rc.x, rc.y, rc.width, rc.height, flags);
     if (!sdl.window) {
         Com_EPrintf("Couldn't create SDL window: %s\n", SDL_GetError());
         goto fail;
+    }
+
+    if (api == GAPI_METAL) {
+        sdl.metal_view = SDL_Metal_CreateView(sdl.window);
+        if (!sdl.metal_view) {
+            Com_EPrintf("Couldn't create a Metal view: %s\n", SDL_GetError());
+            goto fail;
+        }
     }
 
     SDL_SetWindowMinimumSize(sdl.window, 320, 240);

@@ -18,6 +18,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "vkpt.h"
 #include "precomputed_sky.h"
+#include "ri_host.h"
+#include "ri_pass.h"
+#include "slang/Q2SceneBindings.h"
 #include "refresh/refresh.h"
 #define _USE_MATH_DEFINES
 #include <math.h>
@@ -27,7 +30,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 // ----------------------------------------------------------------------------
 
-const struct AtmosphereParameters* Constants = NULL;
+static const struct AtmosphereParameters* Constants = NULL;
 
 #define EARTH_SURFACE_RADIUS (6360.0f)
 #define EARTH_ATMOSPHERE_RADIUS (6420.f)
@@ -61,238 +64,60 @@ static struct AtmosphereParameters Params_Stroggos = {
 
 // ----------------------------------------------------------------------------
 
-struct ImageGPUInfo
-{
-	VkImage			Image;
-	VkDeviceMemory	DeviceMemory;
-	VkImageView		View;
-};
+static vkpt_lazy_image_t SkyTransmittance;
+static vkpt_lazy_image_t SkyInscatter;
+static vkpt_lazy_image_t SkyIrradiance;
+static vkpt_lazy_image_t SkyClouds;
 
-
-
-void ReleaseInfo(struct ImageGPUInfo* Info)
-{
-	vkFreeMemory(qvk.device, Info->DeviceMemory, NULL);
-	vkDestroyImage(qvk.device, Info->Image, NULL);
-	vkDestroyImageView(qvk.device, Info->View, NULL);
-	memset(Info, 0, sizeof(*Info));
-}
-
-struct ImageGPUInfo	SkyTransmittance;
-struct ImageGPUInfo	SkyInscatter;
-struct ImageGPUInfo	SkyIrradiance;
-struct ImageGPUInfo	SkyClouds;
-
-struct ImageGPUInfo TerrainAlbedo;
-struct ImageGPUInfo TerrainNormals;
-struct ImageGPUInfo TerrainDepth;
-
-VkDescriptorSetLayout	uniform_precomputed_descriptor_layout;
-VkDescriptorSet         desc_set_precomputed_ubo;
-
-#define PRECOMPUTED_SKY_BINDING_IDX					0
-#define PRECOMPUTED_SKY_UBO_DESC_SET_IDX			3
+static vkpt_lazy_image_t TerrainAlbedo;
+static vkpt_lazy_image_t TerrainNormals;
+static vkpt_lazy_image_t TerrainDepth;
 
 static BufferResource_t atmosphere_params_buffer;
-static VkDescriptorPool desc_pool_precomputed_ubo;
 
 float terrain_shadowmap_viewproj[16] = { 0.f };
 
 // ----------------------------------------------------------------------------
 
-VkResult UploadImage(void* FirstPixel, size_t total_size, unsigned int Width, unsigned int Height, unsigned int Depth, unsigned int ArraySize, unsigned char Cube, VkFormat PixelFormat, uint32_t Binding, struct ImageGPUInfo* Info, const char* DebugName)
+static size_t BytesPerPixel(uint32_t Format)
 {
-	BufferResource_t buf_img_upload;
-	buffer_create(&buf_img_upload, total_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	return Format == RI_FORMAT_RGBA32_SFLOAT ? 16 : 4;
+}
 
-	void* bn_tex = buffer_map(&buf_img_upload);
-
-	memcpy(bn_tex, FirstPixel, total_size);
-
-	buffer_unmap(&buf_img_upload);
-	bn_tex = NULL;
-
-	enum VkImageType ImageType = VK_IMAGE_TYPE_2D;
-	if (Depth == 0)
-		Depth = 1;
-	if (Depth > 1)
-		ImageType = VK_IMAGE_TYPE_3D;
-
-	VkImageCreateInfo img_info =
-	{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.extent = {
-		.width = Width,
-		.height = Height,
-		.depth = Depth,
-	},
-	.imageType = ImageType,
-	.format = PixelFormat,
-	.mipLevels = 1,
-	.arrayLayers = ArraySize,
-	.samples = VK_SAMPLE_COUNT_1_BIT,
-	.tiling = VK_IMAGE_TILING_OPTIMAL,
-	.usage = VK_IMAGE_USAGE_STORAGE_BIT
-	| VK_IMAGE_USAGE_TRANSFER_DST_BIT
-		| VK_IMAGE_USAGE_SAMPLED_BIT,
-		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-		.queueFamilyIndexCount = qvk.queue_idx_graphics,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.flags = 0
-	};
-
-	if (Cube)
-		img_info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-
-	_VK(vkCreateImage(qvk.device, &img_info, NULL, &Info->Image));
-	ATTACH_LABEL_VARIABLE_NAME(Info->Image, IMAGE, DebugName);
-
-	VkMemoryRequirements mem_req;
-	vkGetImageMemoryRequirements(qvk.device, Info->Image, &mem_req);
-	assert(mem_req.size >= buf_img_upload.size);
-
-	VkMemoryAllocateInfo mem_alloc_info = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.allocationSize = mem_req.size,
-		.memoryTypeIndex = get_memory_type(mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-	};
-
-#ifdef VKPT_DEVICE_GROUPS
-	VkMemoryAllocateFlagsInfo mem_alloc_flags = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-		.flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT,
-		.deviceMask = (1 << qvk.device_count) - 1
-	};
-
-	if (qvk.device_count > 1) {
-		mem_alloc_info.pNext = &mem_alloc_flags;
-	}
-#endif
-
-	_VK(vkAllocateMemory(qvk.device, &mem_alloc_info, NULL, &Info->DeviceMemory));
-
-
-	//_VK(allocate_gpu_memory(mem_req, &Info->DeviceMemory));
-	_VK(vkBindImageMemory(qvk.device, Info->Image, Info->DeviceMemory, 0));
-
-	VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
-	if (Depth > 1)
-		viewType = VK_IMAGE_VIEW_TYPE_3D;
-	if (ArraySize == 6 && Cube)
-		viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-
-	VkImageViewCreateInfo img_view_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.viewType = viewType,
+static bool UploadImage(const void* FirstPixel, unsigned int Width, unsigned int Height, unsigned int Depth, unsigned int ArraySize, enum RITextureViewType_e ViewType, uint32_t PixelFormat, uint32_t Binding, vkpt_lazy_image_t* Info, const char* DebugName)
+{
+	const bool Cube = ViewType == RI_VIEWTYPE_SHADER_RESOURCE_CUBE;
+	const struct RITextureDesc desc = {
+		.type = ViewType == RI_VIEWTYPE_SHADER_RESOURCE_3D ? RI_TEXTURE_3D : RI_TEXTURE_2D,
 		.format = PixelFormat,
-		.image = Info->Image,
-		.subresourceRange = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel = 0,
-		.levelCount = 1,
-		.baseArrayLayer = 0,
-		.layerCount = ArraySize,
-	},
-	.components = {
-		VK_COMPONENT_SWIZZLE_R,
-		VK_COMPONENT_SWIZZLE_G,
-		VK_COMPONENT_SWIZZLE_B,
-		VK_COMPONENT_SWIZZLE_A,			
-	},
+		.width = Width, .height = Height, .depth = Depth, .mipNum = 1, .layerNum = ArraySize,
+		.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_TRANSFER_DST,
+		.flags = Cube ? RI_TEXTURE_FLAG_CUBE_COMPATIBLE : 0,
 	};
 
-	_VK(vkCreateImageView(qvk.device, &img_view_info, NULL, &Info->View));
-	ATTACH_LABEL_VARIABLE_NAME(Info->View, IMAGE_VIEW, DebugName);
+	if (vkpt_create_sampled_image(Info, &desc, ViewType, BytesPerPixel(PixelFormat), FirstPixel, DebugName) != RI_SUCCESS)
+		return false;
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	VkImageSubresourceRange subresource_range = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel = 0,
-		.levelCount = 1,
-		.baseArrayLayer = 0,
-		.layerCount = ArraySize,
-	};
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = Info->Image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-	);
-
-	VkBufferImageCopy cpy_info = {
-		.bufferOffset = 0,
-		.imageSubresource = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.mipLevel = 0,
-		.baseArrayLayer = 0,
-		.layerCount = ArraySize,
-	},
-	.imageOffset = { 0, 0, 0 },
-	.imageExtent = { Width, Height, Depth }
-	};
-	vkCmdCopyBufferToImage(cmd_buf, buf_img_upload.buffer, Info->Image,
-		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy_info);
-
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = Info->Image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-
-	VkDescriptorImageInfo desc_img_info = {
-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		.imageView = Info->View,
-		.sampler = qvk.tex_sampler,
-	};
-
-	VkWriteDescriptorSet s = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = qvk.desc_set_textures_even,
-		.dstBinding = Binding,
-		.dstArrayElement = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		.descriptorCount = 1,
-		.pImageInfo = &desc_img_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	s.dstSet = qvk.desc_set_textures_odd;
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	vkQueueWaitIdle(qvk.queue_graphics);
-
-	buffer_destroy(&buf_img_upload);
-
-	return VK_SUCCESS;
+	vkpt_textures_write_bindless(Binding, 0,
+		ri_descriptor_sampled_image(vkpt_ri_device(), &Info->view, RI_RESOURCE_STATE_SHADER_RESOURCE));
+	return true;
 }
 
 #define ISBITMASK(header,r,g,b,a) ( header.RBitMask == r && header.GBitMask == g && header.BBitMask == b && header.ABitMask == a )
 
-bool LoadImageFromDDS(const char* FileName, uint32_t Binding, struct ImageGPUInfo* Info, const char* DebugName)
+// Loads the file into the bindless slot `Binding`, which the shaders sample as a `ViewType`.
+// When that fails the slot gets a single black texel, so that it is always valid.
+static bool LoadImageFromDDS(const char* FileName, uint32_t Binding, enum RITextureViewType_e ViewType, vkpt_lazy_image_t* Info, const char* DebugName)
 {
 	unsigned char* data = NULL;
+	bool retval = false;
 	int len = FS_LoadFile(FileName, (void**)&data);
 
 	if (!data)
 	{
 		Com_EPrintf("Couldn't read file %s\n", FileName);
-		return false;
+		goto done;
 	}
-
-	bool retval = false;
 
 	const DDS_HEADER* dds = (DDS_HEADER*)data;
 	const DDS_HEADER_DXT10* dxt10 = (DDS_HEADER_DXT10*)(data + sizeof(DDS_HEADER));
@@ -305,17 +130,17 @@ bool LoadImageFromDDS(const char* FileName, uint32_t Binding, struct ImageGPUInf
 
 	int Cube = 0;
 	int ArraySize = 1;
-	VkFormat PixelFormat = VK_FORMAT_UNDEFINED;
+	uint32_t PixelFormat = RI_FORMAT_UNKNOWN;
 	size_t dds_header_size = sizeof(DDS_HEADER);
 
 	if (dds->ddspf.fourCC == MAKEFOURCC('D', 'X', '1', '0'))
 	{
 		if (dxt10->dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM)
-			PixelFormat = VK_FORMAT_R8G8B8A8_UNORM;
+			PixelFormat = RI_FORMAT_RGBA8_UNORM;
 		else if (dxt10->dxgiFormat == DXGI_FORMAT_R32_FLOAT)
-			PixelFormat = VK_FORMAT_R32_SFLOAT;
+			PixelFormat = RI_FORMAT_R32_SFLOAT;
 		else if (dxt10->dxgiFormat == DXGI_FORMAT_R32G32B32A32_FLOAT)
-			PixelFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
+			PixelFormat = RI_FORMAT_RGBA32_SFLOAT;
 		else
 		{
 			Com_EPrintf("File %s uses an unsupported pixel format (%d)\n", FileName, dxt10->dxgiFormat);
@@ -335,135 +160,50 @@ bool LoadImageFromDDS(const char* FileName, uint32_t Binding, struct ImageGPUInf
 		}
 
 		if (ISBITMASK(dds->ddspf, 0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000))
-			PixelFormat = VK_FORMAT_R8G8B8A8_UNORM;
+			PixelFormat = RI_FORMAT_RGBA8_UNORM;
 		else if (ISBITMASK(dds->ddspf, 0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000))
-			PixelFormat = VK_FORMAT_R8G8B8A8_UNORM;
+			PixelFormat = RI_FORMAT_RGBA8_UNORM;
 		else if (ISBITMASK(dds->ddspf, 0xffffffff, 0x00000000, 0x00000000, 0x00000000))
-			PixelFormat = VK_FORMAT_R32_SFLOAT;
+			PixelFormat = RI_FORMAT_R32_SFLOAT;
 		else
+		{
 			Com_EPrintf("File %s uses an unsupported pixel format.\n", FileName);
+			goto done;
+		}
 	}
 
-	UploadImage(data + dds_header_size, len - dds_header_size, dds->width, dds->height, dds->depth, ArraySize, Cube, PixelFormat, Binding, Info, DebugName);
+	const uint32_t Depth = max(dds->depth, 1);
+	const enum RITextureViewType_e FileViewType = Cube ? RI_VIEWTYPE_SHADER_RESOURCE_CUBE
+		: Depth > 1 ? RI_VIEWTYPE_SHADER_RESOURCE_3D : RI_VIEWTYPE_SHADER_RESOURCE_2D;
+	const size_t size = (size_t)dds->width * dds->height * Depth * ArraySize * BytesPerPixel(PixelFormat);
+
+	if (FileViewType != ViewType || dds_header_size + size > len)
+	{
+		Com_EPrintf("File %s does not have the expected contents\n", FileName);
+		goto done;
+	}
+
+	retval = UploadImage(data + dds_header_size, dds->width, dds->height, Depth, ArraySize, ViewType, PixelFormat, Binding, Info, DebugName);
 
 done:
 	FS_FreeFile(data);
+	if (!retval)
+	{
+		static const uint32_t black[6] = { 0 };
+		UploadImage(black, 1, 1, 1, ViewType == RI_VIEWTYPE_SHADER_RESOURCE_CUBE ? 6 : 1, ViewType, RI_FORMAT_RGBA8_UNORM, Binding, Info, DebugName);
+	}
 	return retval;
 }
 
-VkDescriptorSetLayout* SkyGetDescriptorLayout()
+struct RIDescriptor SkyGetParametersDescriptor()
 {
-	return &uniform_precomputed_descriptor_layout;
+	return vkpt_structured_buffer(&atmosphere_params_buffer, sizeof(struct AtmosphereParameters));
 }
 
-VkDescriptorSet SkyGetDescriptorSet()
+static void UpdateParametersBuffer(void)
 {
-	return desc_set_precomputed_ubo;
-}
-
-VkResult
-vkpt_uniform_precomputed_buffer_create(void)
-{
-	VkDescriptorSetLayoutBinding ubo_layout_binding = {
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
-		.binding = PRECOMPUTED_SKY_BINDING_IDX,
-		.stageFlags = VK_SHADER_STAGE_ALL,
-	};
-
-	VkDescriptorSetLayoutCreateInfo layout_info = {
-		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &ubo_layout_binding,
-	};
-
-	_VK(vkCreateDescriptorSetLayout(qvk.device, &layout_info, NULL, &uniform_precomputed_descriptor_layout));
-
-	{
-		buffer_create(&atmosphere_params_buffer, sizeof(struct AtmosphereParameters),
-			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-		buffer_attach_name(&atmosphere_params_buffer, "AtmosphereParameters");
-	}
-
-	VkDescriptorPoolSize pool_size = {
-		.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = MAX_FRAMES_IN_FLIGHT,
-	};
-
-	VkDescriptorPoolCreateInfo pool_info = {
-		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.poolSizeCount = 1,
-		.pPoolSizes = &pool_size,
-		.maxSets = MAX_FRAMES_IN_FLIGHT,
-	};
-
-	_VK(vkCreateDescriptorPool(qvk.device, &pool_info, NULL, &desc_pool_precomputed_ubo));
-
-	VkDescriptorSetAllocateInfo descriptor_set_alloc_info = 
-	{
-		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-		.descriptorPool = desc_pool_precomputed_ubo,
-		.descriptorSetCount = 1,
-		.pSetLayouts = &uniform_precomputed_descriptor_layout,
-	};
-
-	{
-		_VK(vkAllocateDescriptorSets(qvk.device, &descriptor_set_alloc_info, &desc_set_precomputed_ubo));
-
-		BufferResource_t *ubo = &atmosphere_params_buffer;
-
-		VkDescriptorBufferInfo buf_info = {
-			.buffer = ubo->buffer,
-			.offset = 0,
-			.range = sizeof(struct AtmosphereParameters),
-		};
-
-		VkWriteDescriptorSet output_buf_write = {
-			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = desc_set_precomputed_ubo,
-			.dstBinding = PRECOMPUTED_SKY_BINDING_IDX,
-			.dstArrayElement = 0,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.descriptorCount = 1,
-			.pBufferInfo = &buf_info,
-		};
-
-		vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-	}
-
-	return VK_SUCCESS;
-}
-
-VkResult
-vkpt_uniform_precomputed_buffer_destroy(void)
-{
-	vkDestroyDescriptorPool(qvk.device, desc_pool_precomputed_ubo, NULL);
-	vkDestroyDescriptorSetLayout(qvk.device, uniform_precomputed_descriptor_layout, NULL);
-	desc_pool_precomputed_ubo = VK_NULL_HANDLE;
-	uniform_precomputed_descriptor_layout = VK_NULL_HANDLE;
-
-	buffer_destroy(&atmosphere_params_buffer);
-
-	return VK_SUCCESS;
-}
-
-VkResult
-vkpt_uniform_precomputed_buffer_update(void)
-{
-	BufferResource_t *ubo = &atmosphere_params_buffer;
-	assert(ubo->memory != VK_NULL_HANDLE);
-	assert(ubo->buffer != VK_NULL_HANDLE);
-	assert(qvk.current_frame_index < MAX_FRAMES_IN_FLIGHT);
-
-	struct AtmosphereParameters *mapped_ubo = buffer_map(ubo);
-	assert(mapped_ubo);
-	memcpy(mapped_ubo, Constants, sizeof(struct AtmosphereParameters));
-	buffer_unmap(ubo);
-	mapped_ubo = NULL;
-
-	return VK_SUCCESS;
+	memcpy(buffer_map(&atmosphere_params_buffer), Constants, sizeof(struct AtmosphereParameters));
+	buffer_unmap(&atmosphere_params_buffer);
 }
 
 #define MATRIX(row, col) (row * 4 + col)
@@ -560,7 +300,7 @@ void UpdateTerrainShadowMapView(vec3_t forward)
 }
 
 
-VkResult SkyLoadScatterParameters(SkyPreset preset)
+enum RIResult_e SkyLoadScatterParameters(SkyPreset preset)
 {
 	const char* Planet = "UNKNOWN";
 
@@ -575,49 +315,57 @@ VkResult SkyLoadScatterParameters(SkyPreset preset)
 		Constants = &Params_Stroggos;
 	}
 
-	ReleaseInfo(&SkyTransmittance);
-	ReleaseInfo(&SkyInscatter);
-	ReleaseInfo(&SkyIrradiance);
+	else
+		return RI_SUCCESS;
+
+	vkpt_ri_wait_idle();
+
+	vkpt_destroy_lazy_image(&SkyTransmittance);
+	vkpt_destroy_lazy_image(&SkyInscatter);
+	vkpt_destroy_lazy_image(&SkyIrradiance);
 
 	char FileBuf[MAX_QPATH];
 	Q_snprintf(FileBuf, sizeof(FileBuf), "env/transmittance_%s.dds", Planet);
-	LoadImageFromDDS(FileBuf, BINDING_OFFSET_SKY_TRANSMITTANCE, &SkyTransmittance, "SkyTransmittance");
+	LoadImageFromDDS(FileBuf, Q2_BLOCK_SKY_TRANSMITTANCE, RI_VIEWTYPE_SHADER_RESOURCE_2D, &SkyTransmittance, "SkyTransmittance");
 	Q_snprintf(FileBuf, sizeof(FileBuf), "env/inscatter_%s.dds", Planet);
-	LoadImageFromDDS(FileBuf, BINDING_OFFSET_SKY_SCATTERING, &SkyInscatter, "SkyInscatter");
+	LoadImageFromDDS(FileBuf, Q2_BLOCK_SKY_SCATTERING, RI_VIEWTYPE_SHADER_RESOURCE_3D, &SkyInscatter, "SkyInscatter");
 	Q_snprintf(FileBuf, sizeof(FileBuf), "env/irradiance_%s.dds", Planet);
-	LoadImageFromDDS(FileBuf, BINDING_OFFSET_SKY_IRRADIANCE, &SkyIrradiance, "SkyIrradiance");
+	LoadImageFromDDS(FileBuf, Q2_BLOCK_SKY_IRRADIANCE, RI_VIEWTYPE_SHADER_RESOURCE_2D, &SkyIrradiance, "SkyIrradiance");
 
-	vkpt_uniform_precomputed_buffer_update();
+	UpdateParametersBuffer();
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult SkyInitializeDataGPU()
+enum RIResult_e SkyInitializeDataGPU()
 {
-	LoadImageFromDDS("env/clouds.dds", BINDING_OFFSET_SKY_CLOUDS, &SkyClouds, "SkyClouds");
+	LoadImageFromDDS("env/clouds.dds", Q2_BLOCK_SKY_CLOUDS, RI_VIEWTYPE_SHADER_RESOURCE_3D, &SkyClouds, "SkyClouds");
 
-	LoadImageFromDDS("env/terrain_albedo.dds", BINDING_OFFSET_TERRAIN_ALBEDO, &TerrainAlbedo, "SkyGBufferAlbedo");
-	LoadImageFromDDS("env/terrain_normal.dds", BINDING_OFFSET_TERRAIN_NORMALS, &TerrainNormals, "SkyGBufferNormals");
-	LoadImageFromDDS("env/terrain_depth.dds", BINDING_OFFSET_TERRAIN_DEPTH, &TerrainDepth, "SkyGBufferDepth");
+	LoadImageFromDDS("env/terrain_albedo.dds", Q2_BLOCK_TERRAIN_ALBEDO, RI_VIEWTYPE_SHADER_RESOURCE_CUBE, &TerrainAlbedo, "SkyGBufferAlbedo");
+	LoadImageFromDDS("env/terrain_normal.dds", Q2_BLOCK_TERRAIN_NORMALS, RI_VIEWTYPE_SHADER_RESOURCE_CUBE, &TerrainNormals, "SkyGBufferNormals");
+	LoadImageFromDDS("env/terrain_depth.dds", Q2_BLOCK_TERRAIN_DEPTH, RI_VIEWTYPE_SHADER_RESOURCE_CUBE, &TerrainDepth, "SkyGBufferDepth");
 	
-	vkpt_uniform_precomputed_buffer_create();
+	RI_CHECK(buffer_create(&atmosphere_params_buffer, sizeof(struct AtmosphereParameters),
+		VKPT_BUFFER_USAGE_STORAGE,
+		RI_MEMORY_HOST_UPLOAD));
+	buffer_attach_name(&atmosphere_params_buffer, "AtmosphereParameters");
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 void SkyReleaseDataGPU()
 {
-	ReleaseInfo(&SkyTransmittance);
-	ReleaseInfo(&SkyInscatter);
-	ReleaseInfo(&SkyIrradiance);
+	vkpt_destroy_lazy_image(&SkyTransmittance);
+	vkpt_destroy_lazy_image(&SkyInscatter);
+	vkpt_destroy_lazy_image(&SkyIrradiance);
 
-	ReleaseInfo(&SkyClouds);
+	vkpt_destroy_lazy_image(&SkyClouds);
 
-	ReleaseInfo(&TerrainAlbedo);
-	ReleaseInfo(&TerrainNormals);
-	ReleaseInfo(&TerrainDepth);
+	vkpt_destroy_lazy_image(&TerrainAlbedo);
+	vkpt_destroy_lazy_image(&TerrainNormals);
+	vkpt_destroy_lazy_image(&TerrainDepth);
 
-	vkpt_uniform_precomputed_buffer_destroy();
+	buffer_destroy(&atmosphere_params_buffer);
 }
 
 // ----------------------------------------------------------------------------
@@ -640,18 +388,6 @@ struct ShadowFace
 	uint32_t C;
 };
 
-struct Shadowmap
-{
-	VkImage				TargetTexture;
-	VkDeviceMemory		AllocatedMemory;
-	VkImageView			DepthView;
-	VkSampler			DepthSampler;
-	VkFramebuffer		FrameBuffer;
-	uint32_t			Width;
-	uint32_t			Height;
-	VkFormat			DepthFormat;
-};
-
 struct ShadowmapGeometry
 {
 	BufferResource_t		Vertexes;
@@ -663,18 +399,16 @@ struct ShadowmapGeometry
 //				Data
 // ----------------------------------------------------------------------------
 
-struct Shadowmap				ShadowmapData;
-struct ShadowmapGeometry		ShadowmapGrid;
-
-extern VkPipelineLayout        pipeline_layout_smap;
-extern VkRenderPass            render_pass_smap;
-extern VkPipeline              pipeline_smap;
+static struct RITexture			ShadowmapTexture;
+static struct RITextureView		ShadowmapTargetView;
+static struct RITextureView		ShadowmapView;
+static struct ShadowmapGeometry	ShadowmapGrid;
 
 // ----------------------------------------------------------------------------
 //				Functions
 // ----------------------------------------------------------------------------
 
-struct ShadowmapGeometry FillVertexAndIndexBuffers(const char* FileName, unsigned int SideSize, float size_km)
+static struct ShadowmapGeometry FillVertexAndIndexBuffers(const char* FileName, unsigned int SideSize, float size_km)
 {
 	struct  ShadowmapGeometry result = { 0 };
 
@@ -708,16 +442,13 @@ struct ShadowmapGeometry FillVertexAndIndexBuffers(const char* FileName, unsigne
 
 	BufferResource_t upload_buffer;
 	buffer_create(&upload_buffer, VertexBufferSize + IndexBufferSize,
-		VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		RI_BUFFER_USAGE_TRANSFER_SRC,
+		RI_MEMORY_HOST_UPLOAD);
 
 	byte* mapped_upload_buf = (byte*)buffer_map(&upload_buffer);
 
 	struct ShadowVertex* vertexes = (struct ShadowVertex*)mapped_upload_buf;
 	struct ShadowFace* indexes = (struct ShadowFace*)(mapped_upload_buf + VertexBufferSize);
-
-	if (!vertexes || !indexes)
-		return result;
 
 	result.IndexCount = IndexCount;
 
@@ -764,76 +495,27 @@ struct ShadowmapGeometry FillVertexAndIndexBuffers(const char* FileName, unsigne
 
 
 	buffer_create(&result.Vertexes, VertexBufferSize,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | RI_BUFFER_USAGE_VERTEX_BUFFER,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&result.Vertexes, "Shadowmap Vertex Buffer");
 
 	buffer_create(&result.Indexes, IndexBufferSize,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | RI_BUFFER_USAGE_INDEX_BUFFER,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&result.Indexes, "Shadowmap Index Buffer");
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-	BUFFER_BARRIER(cmd_buf, 
-		.buffer = upload_buffer.buffer, 
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE);
+	ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &upload_buffer.ri, 0, &result.Vertexes.ri, 0, VertexBufferSize);
+	ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &upload_buffer.ri, VertexBufferSize, &result.Indexes.ri, 0, IndexBufferSize);
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(&result.Vertexes.ri,
+		RI_RESOURCE_STATE_COPY_DST, RI_RESOURCE_STATE_VERTEX_BUFFER, 0, 0));
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(&result.Indexes.ri,
+		RI_RESOURCE_STATE_COPY_DST, RI_RESOURCE_STATE_INDEX_BUFFER, 0, 0));
 
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = result.Vertexes.buffer,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE);
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
 
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = result.Indexes.buffer,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE);
-
-	VkBufferCopy region = {
-		.srcOffset = 0,
-		.dstOffset = 0,
-		.size = VertexBufferSize
-	};
-
-	vkCmdCopyBuffer(cmd_buf, upload_buffer.buffer, result.Vertexes.buffer, 1, &region);
-
-	region.srcOffset = VertexBufferSize;
-	region.size = IndexBufferSize;
-
-	vkCmdCopyBuffer(cmd_buf, upload_buffer.buffer, result.Indexes.buffer, 1, &region);
-
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = result.Vertexes.buffer,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE);
-
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = result.Indexes.buffer,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_INDEX_READ_BIT,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = ShadowmapData.TargetTexture,
-		.subresourceRange = { .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,.levelCount = 1,.layerCount = 1 },
-		.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-	vkQueueWaitIdle(qvk.queue_graphics);
+	ri_queue_wait_idle(qvk.queue_graphics, vkpt_ri_device());
 	buffer_destroy(&upload_buffer);
 
 done:
@@ -846,210 +528,65 @@ done:
 
 // ----------------------------------------------------------------------------
 
-void ReleaseShadowmap(struct Shadowmap* InOutShadowmap)
+static void CreateShadowMap(void)
 {
-	if (InOutShadowmap->DepthSampler)
-		vkDestroySampler(qvk.device, InOutShadowmap->DepthSampler, NULL);
-
-	if (InOutShadowmap->DepthView)
-		vkDestroyImageView(qvk.device, InOutShadowmap->DepthView, NULL);
-	if (InOutShadowmap->TargetTexture)
-		vkDestroyImage(qvk.device, InOutShadowmap->TargetTexture, NULL);
-	if (InOutShadowmap->AllocatedMemory)
-		vkFreeMemory(qvk.device, InOutShadowmap->AllocatedMemory, NULL);
-
-	if (InOutShadowmap->FrameBuffer)
-		vkDestroyFramebuffer(qvk.device, InOutShadowmap->FrameBuffer, NULL);
-}
-
-void CreateShadowMap(struct Shadowmap* InOutShadowmap)
-{
-	InOutShadowmap->DepthFormat = VK_FORMAT_D32_SFLOAT;
-	InOutShadowmap->Width = ShadowmapSize;
-	InOutShadowmap->Height = ShadowmapSize;
-
-	VkImageCreateInfo ShadowTexInfo = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.imageType = VK_IMAGE_TYPE_2D,
-		.extent.width = InOutShadowmap->Width,
-		.extent.height = InOutShadowmap->Height,
-		.extent.depth = 1,
-		.mipLevels = 1,
-		.arrayLayers = 1,
-		.samples = VK_SAMPLE_COUNT_1_BIT,
-		.tiling = VK_IMAGE_TILING_OPTIMAL,
-		.format = InOutShadowmap->DepthFormat,																// Depth stencil attachment
-		.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,		// We will sample directly from the depth attachment for the shadow mapping
+	struct RIDevice *dev = vkpt_ri_device();
+	const struct RITextureDesc desc = {
+		.type = RI_TEXTURE_2D, .format = RI_FORMAT_D32_SFLOAT,
+		.width = ShadowmapSize, .height = ShadowmapSize, .depth = 1, .mipNum = 1, .layerNum = 1,
+		.usage = RI_USAGE_DEPTH_STENCIL_ATTACHMENT | RI_USAGE_SHADER_RESOURCE,
 	};
+	ShadowmapTexture = ri_texture_create(dev, &desc, 0);
+	ri_texture_set_debug_object_name(&ShadowmapTexture, dev, "EnvShadowMap");
 
-	_VK(vkCreateImage(qvk.device, &ShadowTexInfo, NULL, &InOutShadowmap->TargetTexture));
-	ATTACH_LABEL_VARIABLE_NAME(InOutShadowmap->TargetTexture, IMAGE, "EnvShadowMap");
-
-	VkMemoryRequirements memReqs = {0};
-	vkGetImageMemoryRequirements(qvk.device, InOutShadowmap->TargetTexture, &memReqs);
-
-	VkMemoryAllocateInfo memAlloc =
-	{
-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.allocationSize = memReqs.size,
-		.memoryTypeIndex = get_memory_type(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+	struct RITextureViewDesc view = {
+		.viewType = RI_VIEWTYPE_DEPTH_STENCIL_ATTACHMENT, .format = desc.format, .mipNum = 1, .layerNum = 1,
 	};
+	ShadowmapTargetView = ri_texture_view_create(dev, &ShadowmapTexture, &view, 0);
+	view.viewType = RI_VIEWTYPE_SHADER_RESOURCE_2D;
+	ShadowmapView = ri_texture_view_create(dev, &ShadowmapTexture, &view, 0);
 
-	_VK(vkAllocateMemory(qvk.device, &memAlloc, NULL, &InOutShadowmap->AllocatedMemory));
-	_VK(vkBindImageMemory(qvk.device, InOutShadowmap->TargetTexture, InOutShadowmap->AllocatedMemory, 0));
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	vkpt_shadow_map_barrier(cmd_buf, &ShadowmapTexture, RI_RESOURCE_STATE_UNDEFINED, RI_RESOURCE_STATE_SHADER_RESOURCE);
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
 
-	VkImageViewCreateInfo depthStencilView = 
-	{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.viewType = VK_IMAGE_VIEW_TYPE_2D,
-		.format = InOutShadowmap->DepthFormat,
-		.subresourceRange = {
-			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
-			.baseMipLevel = 0,
-			.levelCount = 1,
-			.baseArrayLayer = 0,
-			.layerCount = 1
-		},
-		.image = InOutShadowmap->TargetTexture,
-	};
-
-	_VK(vkCreateImageView(qvk.device, &depthStencilView, NULL, &InOutShadowmap->DepthView));
-
-	VkDescriptorImageInfo desc_img_info = {
-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		.imageView = InOutShadowmap->DepthView,
-		.sampler = qvk.tex_sampler,
-	};
-
-	VkWriteDescriptorSet s = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = qvk.desc_set_textures_even,
-		.dstBinding = BINDING_OFFSET_TERRAIN_SHADOWMAP,
-		.dstArrayElement = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		.descriptorCount = 1,
-		.pImageInfo = &desc_img_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	s.dstSet = qvk.desc_set_textures_odd;
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	VkSamplerCreateInfo sampler = 
-	{
-		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter = VK_FILTER_LINEAR,
-		.minFilter = VK_FILTER_LINEAR,
-		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.addressModeV = sampler.addressModeU,
-		.addressModeW = sampler.addressModeU,
-		.mipLodBias = 0.0f,
-		.maxAnisotropy = 1.0f,
-		.minLod = 0.0f,
-		.maxLod = 1.0f,
-		.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
-	};
-
-	_VK(vkCreateSampler(qvk.device, &sampler, NULL, &InOutShadowmap->DepthSampler));
-
-	// Create frame buffer
-	VkFramebufferCreateInfo fbufCreateInfo = 
-	{
-		.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-		.renderPass = render_pass_smap,
-		.attachmentCount = 1,
-		.pAttachments = &InOutShadowmap->DepthView,
-		.width = InOutShadowmap->Width,
-		.height = InOutShadowmap->Height,
-		.layers = 1,
-	};
-	_VK(vkCreateFramebuffer(qvk.device, &fbufCreateInfo, NULL, &InOutShadowmap->FrameBuffer));
+	vkpt_textures_write_bindless(Q2_BLOCK_TERRAIN_SHADOWMAP, 0,
+		ri_descriptor_sampled_image(dev, &ShadowmapView, RI_RESOURCE_STATE_SHADER_RESOURCE));
 }
 
 // ----------------------------------------------------------------------------
 
 void InitializeShadowmapResources()
 {
-	CreateShadowMap(&ShadowmapData);
+	CreateShadowMap();
 	ShadowmapGrid = FillVertexAndIndexBuffers("env/terrain_heightmap.dds", ShadowmapGridSize, ShadowmapWorldSize);
 }
 
 void ReleaseShadowmapResources()
 {
+	struct RIDevice *dev = vkpt_ri_device();
+
 	buffer_destroy(&ShadowmapGrid.Indexes);
 	buffer_destroy(&ShadowmapGrid.Vertexes);
 	memset(&ShadowmapGrid, 0, sizeof(ShadowmapGrid));
 
-	ReleaseShadowmap(&ShadowmapData);
+	ri_texture_view_dispose(&ShadowmapTargetView, dev);
+	ri_texture_view_dispose(&ShadowmapView, dev);
+	ri_texture_dispose(&ShadowmapTexture, dev);
+	memset(&ShadowmapTargetView, 0, sizeof(ShadowmapTargetView));
+	memset(&ShadowmapView, 0, sizeof(ShadowmapView));
+	memset(&ShadowmapTexture, 0, sizeof(ShadowmapTexture));
 }
 // ----------------------------------------------------------------------------
 
-void RecordCommandBufferShadowmap(VkCommandBuffer cmd_buf)
+void RecordCommandBufferShadowmap(struct RICmd *cmd_buf)
 {
-	IMAGE_BARRIER(cmd_buf,
-		.image = ShadowmapData.TargetTexture,
-		.subresourceRange = { .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .levelCount = 1, .layerCount = 1 },
-		.srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-	);
-	
-	VkClearValue clearValues;
-	clearValues.depthStencil.depth = 1.0f;
-	clearValues.depthStencil.stencil = 0;
+	vkpt_shadow_map_barrier(cmd_buf, &ShadowmapTexture, RI_RESOURCE_STATE_SHADER_RESOURCE, RI_RESOURCE_STATE_DEPTH_WRITE);
 
-	VkRenderPassBeginInfo renderPassBeginInfo =
-	{
-		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-		.renderPass = render_pass_smap,
-		.framebuffer = ShadowmapData.FrameBuffer,
-		.renderArea.extent.width = ShadowmapData.Width,
-		.renderArea.extent.height = ShadowmapData.Height,
-		.clearValueCount = 1,
-		.pClearValues = &clearValues,
-	};
+	vkpt_shadow_map_begin(cmd_buf, &ShadowmapTargetView, ShadowmapSize);
+	vkpt_shadow_map_draw(cmd_buf, terrain_shadowmap_viewproj, &ShadowmapGrid.Vertexes, 0, &ShadowmapGrid.Indexes,
+		0, ShadowmapGrid.IndexCount);
+	vkpt_shadow_map_end(cmd_buf);
 
-	vkCmdBeginRenderPass(cmd_buf, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
-
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_smap);
-
-	VkViewport viewport = 
-	{
-		.width = ShadowmapData.Width,
-		.height = ShadowmapData.Height,
-		.minDepth = 0,
-		.maxDepth = 1.0f,
-	};
-
-	vkCmdSetViewport(cmd_buf, 0, 1, &viewport);
-
-	VkRect2D rect2D = 
-	{
-		.extent.width = ShadowmapData.Width,
-		.extent.height = ShadowmapData.Height,
-		.offset.x = 0,
-		.offset.y = 0,
-	};
-
-	vkCmdSetScissor(cmd_buf, 0, 1, &rect2D);
-
-	vkCmdPushConstants(cmd_buf, pipeline_layout_smap, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float) * 16, terrain_shadowmap_viewproj);
-
-	VkDeviceSize offsets[1] = { 0 };
-	vkCmdBindVertexBuffers(cmd_buf, 0, 1, &ShadowmapGrid.Vertexes.buffer, offsets);
-	vkCmdBindIndexBuffer(cmd_buf, ShadowmapGrid.Indexes.buffer, 0, VK_INDEX_TYPE_UINT32);
-	vkCmdDrawIndexed(cmd_buf, ShadowmapGrid.IndexCount, 1, 0, 0, 0);
-	vkCmdEndRenderPass(cmd_buf);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = ShadowmapData.TargetTexture,
-		.subresourceRange = { .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,.levelCount = 1,.layerCount = 1 },
-		.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-	);
+	vkpt_shadow_map_barrier(cmd_buf, &ShadowmapTexture, RI_RESOURCE_STATE_DEPTH_WRITE, RI_RESOURCE_STATE_SHADER_RESOURCE);
 }

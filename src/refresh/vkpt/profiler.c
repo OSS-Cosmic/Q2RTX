@@ -18,13 +18,13 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 */
 
 #include "vkpt.h"
+#include "ri_query.h"
 
 #include <assert.h>
 
 
 extern cvar_t *cvar_profiler_scale;
 extern cvar_t *cvar_pt_reflect_refract;
-extern cvar_t *cvar_flt_fsr_enable;
 extern cvar_t *cvar_profiler_samples;
 
 // Performance marker debug labels
@@ -48,7 +48,7 @@ typedef struct profiler_entry_samples_s
 } profiler_entry_samples_t;
 
 static struct {
-	VkQueryPool query_pool;
+	struct RIQueryPool query_pool; // empty when the GPU has no timestamps
 
 	uint64_t query_pool_results[NUM_PROFILER_QUERIES_PER_FRAME];
 
@@ -60,27 +60,27 @@ static struct {
 	profiler_entry_samples_t samples[NUM_PROFILER_ENTRIES];
 } profiler_data;
 
-VkResult
+enum RIResult_e
 vkpt_profiler_initialize()
 {
 	memset(&profiler_data, 0, sizeof(profiler_data));
 
-	VkQueryPoolCreateInfo query_pool_info = {
-		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-		.queryType = VK_QUERY_TYPE_TIMESTAMP,
+	const struct RIQueryPoolDesc desc = {
+		.type = RI_QUERY_TYPE_TIMESTAMP,
 		.queryCount = MAX_FRAMES_IN_FLIGHT * NUM_PROFILER_QUERIES_PER_FRAME,
 	};
-	vkCreateQueryPool(qvk.device, &query_pool_info, NULL, &profiler_data.query_pool);
-	return VK_SUCCESS;
+	if (!ri_query_pool_init(&profiler_data.query_pool, vkpt_ri_device(), &desc))
+		Com_WPrintf("The GPU has no timestamps: the profiler and dynamic resolution scaling are not available.\n");
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_profiler_destroy()
 {
-	vkDestroyQueryPool(qvk.device, profiler_data.query_pool, NULL);
+	ri_query_pool_dispose(&profiler_data.query_pool, vkpt_ri_device());
 	for (int i = 0; i < NUM_PROFILER_ENTRIES; i++)
 		Z_Free(profiler_data.samples[i].data);
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 static inline void
@@ -168,96 +168,70 @@ reset_samples(int idx)
 	entry_samples->next_idx = 0;
 }
 
-VkResult
-vkpt_profiler_query(VkCommandBuffer cmd_buf, int idx, VKPTProfilerAction action)
+enum RIResult_e
+vkpt_profiler_query(struct RICmd *cmd_buf, int idx, VKPTProfilerAction action)
 {
+	if (ri_query_pool_is_empty(&profiler_data.query_pool))
+		return RI_SUCCESS;
+
 	idx = idx * 2 + action + qvk.current_frame_index * NUM_PROFILER_QUERIES_PER_FRAME;
 
-	set_current_gpu(cmd_buf, 0);
-
-	VkPipelineStageFlagBits stage = (action == PROFILER_START) 
-		? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT 
-		: VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-
-	vkCmdWriteTimestamp(cmd_buf, stage, profiler_data.query_pool, idx);
-
-	set_current_gpu(cmd_buf, ALL_GPUS);
+	ri_cmd_write_timestamp(cmd_buf, vkpt_ri_device(), &profiler_data.query_pool, idx,
+		(action == PROFILER_START) ? RI_TIMESTAMP_BEGIN : RI_TIMESTAMP_END);
 
 	profiler_data.queries_used[idx] = true;
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
-vkpt_profiler_next_frame(VkCommandBuffer cmd_buf)
+/* Publishes the frame's timestamps, for the APIs that need it, once the last was written. */
+void
+vkpt_profiler_end_frame(struct RICmd *cmd_buf)
+{
+	if (!ri_query_pool_is_empty(&profiler_data.query_pool))
+		ri_cmd_resolve_query_pool(cmd_buf, vkpt_ri_device(), &profiler_data.query_pool,
+			NUM_PROFILER_QUERIES_PER_FRAME * qvk.current_frame_index, NUM_PROFILER_QUERIES_PER_FRAME);
+}
+
+enum RIResult_e
+vkpt_profiler_next_frame(struct RICmd *cmd_buf)
 {
 	// Resize sample buffers, if necessary
 	size_t new_samples = max(cvar_profiler_samples->integer, 1);
 	if (profiler_data.allocated_samples != new_samples)
 		set_sample_count(new_samples);
 
-	bool any_queries_used = false;
+	if (ri_query_pool_is_empty(&profiler_data.query_pool))
+		return RI_SUCCESS;
 
-	for (int idx = 0; idx < NUM_PROFILER_QUERIES_PER_FRAME; idx++)
+	const uint32_t first_query = NUM_PROFILER_QUERIES_PER_FRAME * qvk.current_frame_index;
+
+	for (int idx = 0; idx < NUM_PROFILER_ENTRIES; idx++)
 	{
-		if (profiler_data.queries_used[idx + qvk.current_frame_index * NUM_PROFILER_QUERIES_PER_FRAME])
+		const uint32_t query = first_query + idx * 2;
+		uint64_t *result = &profiler_data.query_pool_results[idx * 2];
+
+		// The frame that wrote these is over, so a pair that was written is ready.
+		if (!profiler_data.queries_used[query] || !profiler_data.queries_used[query + 1]
+			|| !ri_query_pool_get_results(&profiler_data.query_pool, vkpt_ri_device(), query, 2, result)
+			|| result[0] == 0 || result[1] == 0)
 		{
-			any_queries_used = true;
-			break;
+			result[0] = result[1] = 0;
+			reset_samples(idx);
+			continue;
 		}
+
+		// Metal does not order the clocks of passes that ran side by side.
+		if (result[1] < result[0])
+			result[1] = result[0];
+		record_sample(idx, result[1] - result[0]);
 	}
 
-	if (any_queries_used)
-	{
-		VkResult result = vkGetQueryPoolResults(qvk.device, profiler_data.query_pool,
-			NUM_PROFILER_QUERIES_PER_FRAME * qvk.current_frame_index,
-			NUM_PROFILER_QUERIES_PER_FRAME,
-			sizeof(profiler_data.query_pool_results),
-			profiler_data.query_pool_results,
-			sizeof(profiler_data.query_pool_results[0]),
-			VK_QUERY_RESULT_64_BIT);
-
-		if (result != VK_SUCCESS && result != VK_NOT_READY)
-		{
-			Com_EPrintf("Failed call to vkGetQueryPoolResults, error code = %d\n", result);
-			any_queries_used = false;
-		}
-	}
-
-	if (any_queries_used)
-	{
-		for (int idx = 0; idx < NUM_PROFILER_ENTRIES; idx++)
-		{
-			if (!profiler_data.queries_used[idx * 2 + qvk.current_frame_index * NUM_PROFILER_QUERIES_PER_FRAME])
-			{
-				profiler_data.query_pool_results[idx * 2 + 0] = 0;
-				profiler_data.query_pool_results[idx * 2 + 1] = 0;
-				reset_samples(idx);
-			}
-			else
-			{
-				uint64_t begin = profiler_data.query_pool_results[idx * 2 + 0];
-				uint64_t end = profiler_data.query_pool_results[idx * 2 + 1];
-
-				if (begin != 0 && end != 0)
-					record_sample(idx, end - begin);
-				else
-					reset_samples(idx);
-			}
-		}
-	}
-	else
-	{
-		memset(profiler_data.query_pool_results, 0, sizeof(profiler_data.query_pool_results));
-	}
-
-	vkCmdResetQueryPool(cmd_buf, profiler_data.query_pool,
-			NUM_PROFILER_QUERIES_PER_FRAME * qvk.current_frame_index, 
-			NUM_PROFILER_QUERIES_PER_FRAME);
+	ri_cmd_reset_query_pool(cmd_buf, vkpt_ri_device(), &profiler_data.query_pool, first_query, NUM_PROFILER_QUERIES_PER_FRAME);
 
 	memset(profiler_data.queries_used + qvk.current_frame_index * NUM_PROFILER_QUERIES_PER_FRAME, 0, sizeof(bool) * NUM_PROFILER_QUERIES_PER_FRAME);
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 static void
@@ -286,11 +260,9 @@ draw_query(int x, int y, qhandle_t font, const char *enum_name, int idx)
 void
 draw_profiler(int)
 {
-	/* The frame graph can fall back after recording NRD work, so use the
-	 * measured composite pass rather than cvar state or backend availability. */
-	bool use_nrd = vkpt_get_profiler_result(PROFILER_NRD_COMPOSITE) > 0.0;
 	float profiler_scale = R_ClampScale(cvar_profiler_scale);
-	int x = 500 * profiler_scale;
+	// 256 pixels of names and 25 characters of numbers, kept inside a narrow window
+	int x = min(500, max(0, r_config.width - (256 + 25 * 8))) * profiler_scale;
 	int y = 100 * profiler_scale;
 
 	qhandle_t font;
@@ -314,35 +286,16 @@ draw_profiler(int)
 	PROFILER_DO(PROFILER_PRIMARY_RAYS, 1);
 	if (cvar_pt_reflect_refract->integer > 0) { PROFILER_DO(PROFILER_REFLECT_REFRACT_1, 1); }
 	if (cvar_pt_reflect_refract->integer > 1) { PROFILER_DO(PROFILER_REFLECT_REFRACT_2, 1); }
-	PROFILER_DO(PROFILER_DIRECT_LIGHTING, 1);
-	PROFILER_DO(PROFILER_INDIRECT_LIGHTING, 1);
-	PROFILER_DO(PROFILER_INDIRECT_LIGHTING_0, 2);
-	PROFILER_DO(PROFILER_INDIRECT_LIGHTING_1, 2);
+	PROFILER_DO(PROFILER_RC_PROBES, 1);
+	PROFILER_DO(PROFILER_RC_SCREEN, 1);
 	PROFILER_DO(PROFILER_GOD_RAYS, 1);
 	PROFILER_DO(PROFILER_GOD_RAYS_REFLECT_REFRACT, 1);
 	PROFILER_DO(PROFILER_GOD_RAYS_FILTER, 1);
-	if (use_nrd)
-	{
-        PROFILER_DO(PROFILER_NRD_CONFIDENCE_TRACE, 1);
-        PROFILER_DO(PROFILER_NRD_CONFIDENCE_FILTER, 1);
-		PROFILER_DO(PROFILER_NRD_PREPARE, 1);
-		PROFILER_DO(PROFILER_NRD_DENOISE, 1);
-		PROFILER_DO(PROFILER_NRD_COMPOSITE, 1);
-	}
-	else
-	{
-		PROFILER_DO(PROFILER_COMPOSITING, 1);
-	}
-	if (qvk.device_count > 1) {
-		PROFILER_DO(PROFILER_MGPU_TRANSFERS, 1);
-	}
+	PROFILER_DO(PROFILER_COMPOSITING, 1);
 	PROFILER_DO(PROFILER_INTERLEAVE, 1);
 	PROFILER_DO(PROFILER_BLOOM, 1);
 	PROFILER_DO(PROFILER_TONE_MAPPING, 2);
-	if(cvar_flt_fsr_enable->integer != 0)
-	{
-		PROFILER_DO(PROFILER_FSR, 1);
-	}
+	// No row for the upscaler: MetalFX runs in encoders of its own, which have no timestamps.
 #undef PROFILER_DO
 
 	R_SetScale(1.0f);
@@ -354,7 +307,7 @@ double vkpt_get_profiler_result(int idx)
 	uint64_t end = profiler_data.query_pool_results[idx * 2 + 1];
 
 	if (begin == 0 || end == 0)
-		return 0.0; // one of these queries was unavailable at the time vkGetQueryPoolResults was called
+		return 0.0; // one of these queries was unavailable when the results were read
 
 	double ms = (double)(end - begin) * 1e-6 * qvk.timestampPeriod;
 	return ms;

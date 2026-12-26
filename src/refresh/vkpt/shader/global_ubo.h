@@ -23,8 +23,6 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "constants.h"
 #include "shader_structs.h"
 
-#define GLOBAL_UBO_BINDING_IDX               0
-#define GLOBAL_INSTANCE_BUFFER_BINDING_IDX   1
 
 
 #define UBO_CVAR_DO(name, default_value) GLOBAL_UBO_VAR_LIST_DO(float, name)
@@ -35,46 +33,16 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // Variables that have "_lf", "_hf" or "_spec" suffix apply to the low-frequency, high-frequency or specular lighting channels, respectively.
 
 #define UBO_CVAR_LIST \
-	UBO_CVAR_DO(flt_antilag_hf, 1) /* A-SVGF anti-lag filter strength, [0..inf) */ \
-	UBO_CVAR_DO(flt_antilag_lf, 0.2) \
-	UBO_CVAR_DO(flt_antilag_spec, 2) \
-	UBO_CVAR_DO(flt_antilag_spec_motion, 0.004) /* scaler for motion vector scaled specular anti-blur adjustment */ \
-	UBO_CVAR_DO(flt_atrous_depth, 0.5) /* wavelet fitler sensitivity to depth, [0..inf) */ \
-	UBO_CVAR_DO(flt_atrous_deflicker_lf, 2) /* max brightness difference between adjacent pixels in the LF channel, (0..inf) */ \
-	UBO_CVAR_DO(flt_atrous_hf, 4) /* number of a-trous wavelet filter iterations on the LF channel, [0..4] */ \
-	UBO_CVAR_DO(flt_atrous_lf, 4) \
-	UBO_CVAR_DO(flt_atrous_spec, 3) \
-	UBO_CVAR_DO(flt_atrous_lum_hf, 16) /* wavelet filter sensitivity to luminance, [0..inf) */ \
-	UBO_CVAR_DO(flt_atrous_normal_hf, 64) /* wavelet filter sensitivity to normals, [0..inf) */ \
-	UBO_CVAR_DO(flt_atrous_normal_lf, 8) \
-	UBO_CVAR_DO(flt_atrous_normal_spec, 1) \
-	UBO_CVAR_DO(flt_enable, 1) /* switch for the entire SVGF reconstruction, 0 or 1 */ \
+	UBO_CVAR_DO(flt_enable, 1) /* demodulated lighting, TAA and MetalFX, 0 or 1 */ \
 	UBO_CVAR_DO(flt_fixed_albedo, 0) /* if nonzero, replaces surface albedo with that value after filtering */ \
-	UBO_CVAR_DO(flt_grad_weapon, 0.25) /* gradient scale for the first person weapon, [0..1] */ \
-	UBO_CVAR_DO(flt_min_alpha_color_hf, 0.02) /* minimum weight for the new frame data, color channel, (0..1] */ \
-	UBO_CVAR_DO(flt_nrd_spec_sh, 1) /* directional specular denoising */ \
-	UBO_CVAR_DO(flt_nrd_spec_antilag, 0) /* restore SDK specular anti-lag defaults */ \
-	UBO_CVAR_DO(flt_nrd_spec_confidence, 1) /* retraced lighting confidence */ \
-	UBO_CVAR_DO(flt_nrd_spec_history_seconds, 1) /* accumulation duration, capped at 60 frames */ \
-	UBO_CVAR_DO(flt_nrd_spec_lobe_scale, 1.5) /* SH normal rejection tolerance multiplier */ \
-	UBO_CVAR_DO(flt_nrd_debug, 0) /* 1 confidence, 2 unresolved specular, 3 resolved specular */ \
-	UBO_CVAR_DO(flt_nrd_spec_denoiser, 1) /* NRD specular denoiser: 0 = REBLUR, 1 = RELAX */ \
-	UBO_CVAR_DO(flt_min_alpha_color_lf, 0.01) \
-	UBO_CVAR_DO(flt_min_alpha_color_spec, 0.01) \
-	UBO_CVAR_DO(flt_min_alpha_moments_hf, 0.01) /* minimum weight for the new frame data, moments channel, (0..1] */  \
 	UBO_CVAR_DO(flt_scale_hf, 1) /* overall per-channel output scale, [0..inf) */ \
 	UBO_CVAR_DO(flt_scale_lf, 1) \
 	UBO_CVAR_DO(flt_scale_overlay, 1.0) /* scale for transparent and emissive objects visible with primary rays */ \
 	UBO_CVAR_DO(flt_scale_spec, 1) \
-	UBO_CVAR_DO(flt_show_gradients, 0) /* switch for showing the gradient values as overlay image, 0 or 1 */ \
-	UBO_CVAR_DO(flt_fsr_reflection_tc, 0.6) /* FSR3 transparency&composition mask value on reflective and refractive pixels, [0..1] */ \
+	UBO_CVAR_DO(flt_upscale_reflection_tc, 0.6) /* upscaler transparency&composition mask value on reflective and refractive pixels, [0..1] */ \
 	UBO_CVAR_DO(flt_taa, 2) /* temporal anti-aliasing mode: 0 = off, 1 = regular TAA, 2 = temporal upscale */ \
 	UBO_CVAR_DO(flt_taa_anti_sparkle, 0.25) /* strength of the anti-sparkle filter of TAA, [0..1] */ \
 	UBO_CVAR_DO(flt_taa_variance, 1.0) /* temporal AA variance window scale, 0 means disable NCC, [0..inf) */ \
-	UBO_CVAR_DO(flt_taa_history_weight, 0.95) /* temporal AA weight of the history sample, [0..1) */ \
-	UBO_CVAR_DO(flt_temporal_hf, 1) /* temporal filter strength, [0..1] */ \
-	UBO_CVAR_DO(flt_temporal_lf, 1) \
-	UBO_CVAR_DO(flt_temporal_spec, 1) \
 	UBO_CVAR_DO(pt_aperture, 2.0) /* aperture size for the Depth of Field effect, in world units */ \
 	UBO_CVAR_DO(pt_aperture_angle, 0) /* rotation of the polygonal aperture, [0..1] */ \
 	UBO_CVAR_DO(pt_aperture_type, 0) /* number of aperture polygon edges, circular if less than 3 */ \
@@ -82,35 +50,26 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	UBO_CVAR_DO(pt_bump_scale, 1.0) /* scale for normal maps [0..1] */ \
 	UBO_CVAR_DO(pt_cameras, 1) /* switch for security cameras, 0 or 1 */ \
 	UBO_CVAR_DO(pt_direct_polygon_lights, 1) /* switch for direct lighting from local polygon lights, 0 or 1 */ \
-	UBO_CVAR_DO(pt_direct_roughness_threshold, 0.18) /* roughness value where the path tracer switches direct light specular sampling from NDF based to light based, [0..1] */ \
 	UBO_CVAR_DO(pt_direct_dyn_lights, 1) /* switch for direct lighting from local sphere lights, 0 or 1 */ \
 	UBO_CVAR_DO(pt_direct_sun_light, 1) /* switch for direct lighting from the sun, 0 or 1 */ \
 	UBO_CVAR_DO(pt_envmap_brightness, 0.5) /* brightness for the legacy environment map, [0..inf) */ \
 	UBO_CVAR_DO(pt_envmap_desaturate, 0.1) /* desaturation factor for the legacy environment map, [0..1] */ \
 	UBO_CVAR_DO(pt_explosion_brightness, 4.0) /* brightness factor for explosions */ \
-	UBO_CVAR_DO(pt_fake_roughness_threshold, 0.20) /* roughness value where the path tracer starts switching indirect light specular sampling from NDF based to SH based, [0..1] */ \
 	UBO_CVAR_DO(pt_focus, 200) /* focal distance for the Depth of Field effect, in world units */ \
 	UBO_CVAR_DO(pt_fog_brightness, 0.01) /* global multiplier for the color of fog volumes */ \
 	UBO_CVAR_DO(pt_indirect_polygon_lights, 1) /* switch for bounce lighting from local polygon lights, 0 or 1 */ \
 	UBO_CVAR_DO(pt_indirect_dyn_lights, 1) /* switch for bounce lighting from local sphere lights, 0 or 1 */ \
-	UBO_CVAR_DO(pt_light_stats, 1) /* switch for statistical light PDF correction, 0 or 1 */ \
-	UBO_CVAR_DO(pt_max_log_sky_luminance, -3) /* maximum sky luminance, log2 scale, used for polygon light selection, (-inf..inf) */ \
-	UBO_CVAR_DO(pt_min_log_sky_luminance, -10) /* minimum sky luminance, log2 scale, used for polygon light selection, (-inf..inf) */ \
 	UBO_CVAR_DO(pt_metallic_override, -1) /* overrides metallic parameter of all materials if non-negative, [0..1] */ \
 	UBO_CVAR_DO(pt_ndf_trim, 0.9) /* trim factor for GGX NDF sampling (0..1] */ \
-	UBO_CVAR_DO(pt_num_bounce_rays, 1) /* number of bounce rays, valid values are 0 (disabled), 0.5 (half-res diffuse), 1 (full-res diffuse + specular), 2 (two bounces) */ \
 	UBO_CVAR_DO(pt_particle_softness, 0.7) /* particle softness */ \
 	UBO_CVAR_DO(pt_particle_brightness, 100) /* particle brightness */ \
 	UBO_CVAR_DO(pt_reflect_refract, 2) /* number of reflection or refraction bounces: 0, 1 or 2 */ \
 	UBO_CVAR_DO(pt_roughness_override, -1) /* overrides roughness of all materials if non-negative, [0..1] */ \
-	UBO_CVAR_DO(pt_specular_anti_flicker, 2) /* fade factor for rough reflections of surfaces far away, [0..inf) */ \
-	UBO_CVAR_DO(pt_specular_mis, 1) /* enables the use of MIS between specular direct lighting and BRDF specular rays */ \
 	UBO_CVAR_DO(pt_show_sky, 0) /* switch for showing the sky polygons, 0 or 1 */ \
-	UBO_CVAR_DO(pt_sun_bounce_range, 2000) /* range limiter for indirect lighting from the sun, helps reduce noise, (0..inf) */ \
 	UBO_CVAR_DO(pt_sun_specular, 1.0) /* scale for the direct specular reflection of the sun */ \
 	UBO_CVAR_DO(pt_texture_lod_bias, 0) /* LOD bias for textures, (-inf..inf) */ \
 	UBO_CVAR_DO(pt_toksvig, 1) /* intensity of Toksvig roughness correction, [0..inf) */ \
-	UBO_CVAR_DO(pt_thick_glass, 0) /* switch for thick glass refraction: 0 (disabled), 1 (reference mode only), 2 (real-time mode) */ \
+	UBO_CVAR_DO(pt_thick_glass, 0) /* switch for thick glass refraction: 0 (disabled), 2 (enabled) */ \
 	UBO_CVAR_DO(pt_water_density, 0.5) /* scale for light extinction in water and other media, [0..inf) */ \
 	UBO_CVAR_DO(tm_debug, 0) /* switch to show the histogram (1) or tonemapping curve (2) */ \
 	UBO_CVAR_DO(tm_dyn_range_stops, 7.0) /* Effective display dynamic range in linear stops = log2((max+refl)/(darkest+refl)) (eqn. 6), (-inf..0) */ \
@@ -168,7 +127,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(int,             physical_sky_flags) \
 	\
 	GLOBAL_UBO_VAR_LIST_DO(float,           sky_scattering) \
-	GLOBAL_UBO_VAR_LIST_DO(float,           temporal_blend_factor) \
+	GLOBAL_UBO_VAR_LIST_DO(float,           padding1) \
 	GLOBAL_UBO_VAR_LIST_DO(int,             planet_albedo_map) \
 	GLOBAL_UBO_VAR_LIST_DO(int,             planet_normal_map) \
 	\
@@ -211,7 +170,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(vec2,            projection_fov_scale_prev) \
 	\
 	GLOBAL_UBO_VAR_LIST_DO(vec2,            padding) \
-	GLOBAL_UBO_VAR_LIST_DO(int,             fsr3_enabled) \
+	GLOBAL_UBO_VAR_LIST_DO(int,             upscaler_enabled) \
 	GLOBAL_UBO_VAR_LIST_DO(int,             pt_projection) \
 	\
 	\
@@ -242,8 +201,6 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(int,             weapon_left_handed) \
 	GLOBAL_UBO_VAR_LIST_DO(float,           ui_color_scale) \
 	\
-	GLOBAL_UBO_VAR_LIST_DO(int,             nrd_active) \
-	GLOBAL_UBO_VAR_LIST_DO(int,             nrd_history_valid) \
 	UBO_CVAR_LIST // WARNING: Do not put any other members into global_ubo after this: the CVAR list is not vec4-aligned
 
 BEGIN_SHADER_STRUCT( DynLightData )
@@ -328,14 +285,6 @@ struct GlobalUniformBuffer {
 #define GLOBAL_UBO_VAR_LIST_DO(type, name) type name;
 	GLOBAL_UBO_VAR_LIST
 #undef  GLOBAL_UBO_VAR_LIST_DO
-};
-
-layout(set = GLOBAL_UBO_DESC_SET_IDX, binding = GLOBAL_UBO_BINDING_IDX, std140) uniform UBO {
-	GlobalUniformBuffer global_ubo;
-};
-
-layout(set = GLOBAL_UBO_DESC_SET_IDX, binding = GLOBAL_INSTANCE_BUFFER_BINDING_IDX) readonly buffer InstanceSSBO {
-	InstanceBuffer instance_buffer;
 };
 
 #endif

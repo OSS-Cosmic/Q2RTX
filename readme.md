@@ -36,13 +36,6 @@ The **Quake II** game data files remain copyrighted and licensed under the
 original id Software terms, so you cannot redistribute the pak files from the
 original game.
 
-The required [NVIDIA Real-time Denoisers (NRD)](https://github.com/NVIDIA-RTX/NRD)
-SDK dependency for VKPT is governed by the NVIDIA RTX SDKs License in
-[extern/NRD/LICENSE.txt](extern/NRD/LICENSE.txt), not the GPL. When enabled, its
-NVIDIA-licensed SDK code is built into the application. Public redistribution of
-binaries containing that code is not enabled or endorsed pending permission and
-compliance review.
-
 ## Features
 
 **Quake II RTX** introduces the following features:
@@ -81,10 +74,9 @@ To run a development build, download the artifact, extract it and put `q2rtx_med
 
 Also, some source files have comments that explain various parts of the renderer:
 
-  * [asvgf.glsl](src/refresh/vkpt/shader/asvgf.glsl) explains the denoiser filters
-  * [checkerboard_interleave.comp](src/refresh/vkpt/shader/checkerboard_interleave.comp) shows how checkerboarded rendering facilitates path tracing on multiple GPUs and helps with water and glass surfaces
-  * [path_tracer.h](src/refresh/vkpt/shader/path_tracer.h) gives an overview of the path tracer
-  * [tone_mapping_histogram.comp](src/refresh/vkpt/shader/tone_mapping_histogram.comp) explains the tone mapping solution 
+  * [RcTypes.h](src/refresh/vkpt/slang/RC/RcTypes.h) and the files next to it hold the radiance cascades that light the scene
+  * [Interleave.slang](src/refresh/vkpt/slang/Interleave.slang) shows how checkerboarded rendering helps with water and glass surfaces
+  * [ToneMapHistogram.slang](src/refresh/vkpt/slang/ToneMapHistogram.slang) explains the tone mapping solution
 
 
 ## Support and Feedback
@@ -119,9 +111,11 @@ Note: Linux ppc64le is also known to work though not officially supported.
 | AMD GPU driver <br> https://www.amd.com/en/support      | 21.1.1      |
 | git <br> https://git-scm.com/downloads                  | 2.15        |
 | CMake <br> https://cmake.org/download/                  | 3.8         |
-| Vulkan SDK <br> https://www.lunarg.com/vulkan-sdk/      | 1.2.162     |
+| Vulkan SDK <br> https://www.lunarg.com/vulkan-sdk/ (Windows and Linux) | 1.2.162 |
 
-The NRD SDK requires CMake 3.22 or newer.
+On macOS the game uses Metal and needs no Vulkan SDK; the other platforms use Vulkan. The RTX renderer needs a GPU with
+ray queries and requires CMake 3.22 or newer to build. Its shaders are written in Slang; CMake downloads a
+pinned `slangc` at configure time unless `SLANG_COMPILER` points at one.
 
 ## Submodules
 
@@ -131,20 +125,15 @@ The NRD SDK requires CMake 3.22 or newer.
 * [stb](https://github.com/nothings/stb)
 * [tinyobjloader-c](https://github.com/syoyo/tinyobjloader-c)
 * [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)
-* [glslang](https://github.com/KhronosGroup/glslang) (optional, see the `CONFIG_BUILD_GLSLANG` CMake option)
 * [openal-soft](https://github.com/kcat/openal-soft)
-* [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (required for the Vulkan renderer; initialize with `git submodule update --init extern/FidelityFX-SDK`)
-* [NRD](https://github.com/NVIDIA-RTX/NRD) (required; initialize with `git submodule update --init extern/NRD`)
 
 ## Build Instructions
+
+On Linux and macOS, `build-linux.sh` and `build-macos.sh` do all of the steps below; see [BUILD.md](BUILD.md).
 
   1. Clone the repository and its submodules from git :
 
      `git clone --recursive https://github.com/NVIDIA/Q2RTX.git `
-
-     If the repository was not cloned recursively, initialize the staged
-     FidelityFX SDK before configuring the Vulkan renderer:
-     `git submodule update --init extern/FidelityFX-SDK`
 
   2. Create a build folder named `build` under the repository root (`Q2RTX/build`)     
 
@@ -158,16 +147,6 @@ The NRD SDK requires CMake 3.22 or newer.
 
   4. Configure CMake with either the GUI or the command line and point the build at the `build` folder
      created in step 2.
-
-     Initialize the required NRD SDK submodule before configuring:
-     `git submodule update --init extern/NRD`
-     Configure the SDK with `cmake -S extern/NRD -B build/nrd`. NRD requires CMake
-     3.22 or newer when it is enabled.
-
-     The Vulkan build compiles the pinned FSR3 upscaler sources and HLSL
-     shaders from the staged SDK. When `CONFIG_BUILD_GLSLANG` is enabled,
-     CMake uses the bundled glslang HLSL front end; otherwise provide a system
-     `glslangValidator` with HLSL support.
 
      `cd build`  
      `cmake ..`
@@ -193,17 +172,12 @@ Music playback support is using code adapted from the [Yamagi Quake 2](https://w
 
 ## Photo Mode
 
-When a single player game or demo playback is paused, normally with the `pause` key, the photo mode activates. 
-In this mode, denoisers and some other real-time rendering approximations are disabled, and the image is produced
-using accumulation rendering instead. This means that the engine renders the same frame hundreds or thousands of times,
-with different noise patterns, and averages the results. Once the image is stable enough, you can save a screenshot.
+When a single player game or demo playback is paused, normally with the `pause` key, the photo mode activates.
+In this mode you can set up a view and save a screenshot.
 
-In addition to rendering higher quality images, the photo mode has some unique features. One of them is the
-**Depth of Field** (DoF) effect, which simulates camera aperture and defocus blur, or bokeh. In contrast with DoF effects
-used in real-time renderers found in other games, this implementation computes "true" DoF, which works correctly through reflections and refractions, and has no edge artifacts. Unfortunately, it produces a lot of noise instead, so thousands
-of frames of accumulation are often needed to get a clean picture. To control DoF in the game, use the mouse wheel and 
-`Shift/Ctrl` modifier keys: wheel alone adjusts the focal distance, `Shift+Wheel` adjusts the aperture size, and `Ctrl` makes
-the adjustments finer.
+One of its features is the **Depth of Field** (DoF) effect, which simulates camera aperture and defocus blur, or bokeh.
+To control it, use the mouse wheel and `Shift/Ctrl` modifier keys: wheel alone adjusts the focal distance, `Shift+Wheel`
+adjusts the aperture size, and `Ctrl` makes the adjustments finer.
 
 Another feature of the photo mode is free camera controls. Once the game is paused, you can move the camera and 
 detach it from the character. To move the camera, use the regular `W/A/S/D` keys, plus `Q/E` to move up and down. `Shift` makes
@@ -212,7 +186,7 @@ mouse button. To zoom, move the mouse up or down while holding the right mouse b
 move the mouse left or right while holding both mouse buttons.
 
 Settings for all these features can be found in the game menu. To adjust the settings from the console, see the
-`pt_accumulation_rendering`, `pt_dof`, `pt_aperture`, `pt_freecam` and some other similar console variables in the 
+`pt_dof`, `pt_aperture`, `pt_freecam` and some other similar console variables in the 
 [Client Manual](doc/client.md).
 
 ## Material System

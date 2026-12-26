@@ -65,7 +65,7 @@ run_deploy() {
 }
 
 # Q2RTX needs its submodules; CMake also shells out to git at configure time.
-if [[ ! -f extern/glslang/CMakeLists.txt ]]; then
+if [[ ! -f extern/zlib/CMakeLists.txt ]]; then
     echo "==> Initialising git submodules"
     git submodule update --init --recursive
 fi
@@ -110,7 +110,7 @@ if [[ ! -f build/CMakeCache.txt ]] && command -v ninja >/dev/null 2>&1; then
 fi
 
 echo "==> Configuring ($BUILD_TYPE)"
-cmake -B ./build "${GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCONFIG_BUILD_GLSLANG=ON "${EXTRA_ARGS[@]}"
+cmake -B ./build "${GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "${EXTRA_ARGS[@]}"
 cmake --build ./build -j"$JOBS"
 echo "==> Build complete: ./q2rtx and ./q2rtxded"
 run_deploy

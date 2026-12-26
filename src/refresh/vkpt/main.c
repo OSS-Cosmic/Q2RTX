@@ -32,9 +32,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "refresh/models.h"
 #include "system/hunk.h"
 #include "vkpt.h"
+#include "ri_host.h"
+#include "rc.h"
 #include "material.h"
 #include "fog.h"
 #include "cameras.h"
+#include "ri_query.h"
 #include "physical_sky.h"
 #include "conversion.h"
 #include "../../client/client.h"
@@ -42,9 +45,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "shader/vertex_buffer.h"
 
-#include <vulkan/vulkan.h>
 #include <SDL2/SDL.h>
-#include <SDL2/SDL_vulkan.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,7 +57,6 @@ cvar_t *cvar_profiler_samples = NULL;
 cvar_t *cvar_profiler_scale = NULL;
 cvar_t *cvar_hdr = NULL;
 cvar_t *cvar_vsync = NULL;
-cvar_t *cvar_pt_caustics = NULL;
 cvar_t *cvar_pt_enable_nodraw = NULL;
 cvar_t *cvar_pt_enable_surface_lights = NULL;
 cvar_t *cvar_pt_enable_surface_lights_warp = NULL;
@@ -64,8 +64,6 @@ cvar_t* cvar_pt_surface_lights_fake_emissive_algo = NULL;
 cvar_t* cvar_pt_surface_lights_threshold = NULL;
 cvar_t* cvar_pt_bsp_radiance_scale = NULL;
 cvar_t *cvar_pt_bsp_sky_lights = NULL;
-cvar_t *cvar_pt_accumulation_rendering = NULL;
-cvar_t *cvar_pt_accumulation_rendering_framenum = NULL;
 cvar_t *cvar_pt_projection = NULL;
 cvar_t *cvar_pt_dof = NULL;
 cvar_t* cvar_pt_freecam = NULL;
@@ -90,10 +88,13 @@ static int drs_current_scale = 0;
 static int drs_effective_scale = 0;
 static bool drs_last_frame_world = false;
 
+#ifdef _WIN32
 cvar_t* cvar_min_driver_version_nvidia = NULL;
 cvar_t* cvar_min_driver_version_amd = NULL;
-cvar_t *cvar_ray_tracing_api = NULL;
+#endif
+#if (!VKPT_USE_METAL)
 cvar_t *cvar_vk_validation = NULL;
+#endif
 
 #if USE_DEBUG
 cvar_t *cvar_pt_test_shell = NULL;
@@ -101,13 +102,10 @@ cvar_t *cvar_pt_test_shell = NULL;
 
 extern uiStatic_t uis;
 
-#ifdef VKPT_DEVICE_GROUPS
-cvar_t *cvar_sli = NULL;
-#endif
 
-#ifdef VKPT_IMAGE_DUMPS
-cvar_t *cvar_dump_image = NULL;
-#endif
+
+extern SDL_Window *get_sdl_window(void);
+extern void get_sdl_drawable_size(int *width, int *height);
 
 byte cluster_debug_mask[VIS_MAX_BYTES];
 int cluster_debug_index;
@@ -119,7 +117,6 @@ UBO_CVAR_LIST
 static bsp_t *bsp_world_model;
 
 static bool temporal_frame_valid = false;
-static bool fsr3_failed = false;
 
 static int world_anim_frame = 0;
 
@@ -127,7 +124,6 @@ static vec3_t avg_envmap_color = { 0.f };
 
 static image_t *water_normal_texture = NULL;
 
-int num_accumulated_frames = 0;
 
 static bool frame_ready = false;
 
@@ -144,57 +140,46 @@ typedef enum {
 	VKPT_INIT_RELOAD_SHADER      = (1 << 2),
 } VkptInitFlags_t;
 
+
 typedef struct VkptInit_s {
 	const char *name;
-	VkResult (*initialize)(void);
-	VkResult (*destroy)(void);
+	enum RIResult_e (*initialize)(void);
+	enum RIResult_e (*destroy)(void);
 	VkptInitFlags_t flags;
 	int is_initialized;
 } VkptInit_t;
 VkptInit_t vkpt_initialization[] = {
 	{ "profiler", vkpt_profiler_initialize,            vkpt_profiler_destroy,                VKPT_INIT_DEFAULT,            0 },
+	// the scene's bindless sets, which the modules below write to
+	{ "textures", vkpt_textures_initialize,            vkpt_textures_destroy,                VKPT_INIT_DEFAULT,            0 },
 	{ "vbo",      vkpt_vertex_buffer_create,           vkpt_vertex_buffer_destroy,           VKPT_INIT_DEFAULT,            0 },
 	{ "ubo",      vkpt_uniform_buffer_create,          vkpt_uniform_buffer_destroy,          VKPT_INIT_DEFAULT,            0 },
-	{ "textures", vkpt_textures_initialize,            vkpt_textures_destroy,                VKPT_INIT_DEFAULT,            0 },
 	{ "shadowmap", 	vkpt_shadow_map_initialize,        vkpt_shadow_map_destroy,              VKPT_INIT_DEFAULT,            0 },
 	{ "shadowmap|", vkpt_shadow_map_create_pipelines,  vkpt_shadow_map_destroy_pipelines,    VKPT_INIT_RELOAD_SHADER ,     0 },
 	{ "images",   vkpt_create_images,                  vkpt_destroy_images,                  VKPT_INIT_SWAPCHAIN_RECREATE, 0 },
-	{ "fsr3",     vkpt_fsr3_initialize,                vkpt_fsr3_destroy,                     VKPT_INIT_SWAPCHAIN_RECREATE, 0 },
-#ifdef CONFIG_VKPT_NRD
-	{ "nrd",      vkpt_nrd_initialize,                 vkpt_nrd_destroy,                     VKPT_INIT_SWAPCHAIN_RECREATE, 0 },
-	{ "nrd|",     vkpt_nrd_pipeline_initialize,        vkpt_nrd_pipeline_destroy,             VKPT_INIT_SWAPCHAIN_RECREATE, 0 },
-	{ "nrd||",    vkpt_nrd_create_pipelines,           vkpt_nrd_destroy_pipelines,             VKPT_INIT_RELOAD_SHADER | VKPT_INIT_SWAPCHAIN_RECREATE,      0 },
-#endif
+	{ "upscale",  vkpt_upscaler_initialize,            vkpt_upscaler_destroy,                   VKPT_INIT_SWAPCHAIN_RECREATE, 0 },
 	{ "draw",     vkpt_draw_initialize,                vkpt_draw_destroy,                    VKPT_INIT_DEFAULT,            0 },
 	{ "pt",       vkpt_pt_init,                        vkpt_pt_destroy,                      VKPT_INIT_DEFAULT,            0 },
 	{ "pt|",      vkpt_pt_create_pipelines,            vkpt_pt_destroy_pipelines,            VKPT_INIT_RELOAD_SHADER,      0 },
+	{ "rc",       vkpt_rc_initialize,                  vkpt_rc_destroy,                      VKPT_INIT_DEFAULT,            0 },
+	{ "rc|",      vkpt_rc_create_pipelines,            vkpt_rc_destroy_pipelines,            VKPT_INIT_RELOAD_SHADER,      0 },
+	{ "rcI",      vkpt_rc_create_images,               vkpt_rc_destroy_images,               VKPT_INIT_SWAPCHAIN_RECREATE, 0 },
 	{ "draw|",    vkpt_draw_create_pipelines,          vkpt_draw_destroy_pipelines,          VKPT_INIT_SWAPCHAIN_RECREATE
 																						   | VKPT_INIT_RELOAD_SHADER,      0 },
 	{ "debug",    vkpt_debugdraw_create,               vkpt_debugdraw_destroy,               VKPT_INIT_DEFAULT,            0 },
 	{ "debug|",   vkpt_debugdraw_create_pipelines,     vkpt_debugdraw_destroy_pipelines,     VKPT_INIT_SWAPCHAIN_RECREATE
 																						   | VKPT_INIT_RELOAD_SHADER,      0 },
 	{ "vbo|",     vkpt_vertex_buffer_create_pipelines, vkpt_vertex_buffer_destroy_pipelines, VKPT_INIT_RELOAD_SHADER,      0 },
-	{ "postprocess", vkpt_asvgf_initialize,            vkpt_asvgf_destroy,                   VKPT_INIT_DEFAULT,            0 },
 	{ "postprocess|", vkpt_asvgf_create_pipelines,      vkpt_asvgf_destroy_pipelines,         VKPT_INIT_RELOAD_SHADER,      0 },
-	{ "bloom",    vkpt_bloom_initialize,               vkpt_bloom_destroy,                   VKPT_INIT_DEFAULT,            0 },
+	{ "bloom",    vkpt_bloom_initialize,               NULL,                                 VKPT_INIT_DEFAULT,            0 },
 	{ "bloom|",   vkpt_bloom_create_pipelines,         vkpt_bloom_destroy_pipelines,         VKPT_INIT_RELOAD_SHADER,      0 },
-	{ "tonemap",  vkpt_tone_mapping_initialize,        vkpt_tone_mapping_destroy,            VKPT_INIT_DEFAULT,            0 },
 	{ "tonemap|", vkpt_tone_mapping_create_pipelines,  vkpt_tone_mapping_destroy_pipelines,  VKPT_INIT_RELOAD_SHADER,      0 },
 
 	{ "physicalSky", vkpt_physical_sky_initialize,         vkpt_physical_sky_destroy,            VKPT_INIT_DEFAULT,        0 },
 	{ "physicalSky|", vkpt_physical_sky_create_pipelines,  vkpt_physical_sky_destroy_pipelines,  VKPT_INIT_RELOAD_SHADER,  0 },
 	{ "godrays",    vkpt_initialize_god_rays,           vkpt_destroy_god_rays,              VKPT_INIT_DEFAULT,             0 },
 	{ "godrays|",   vkpt_god_rays_create_pipelines,     vkpt_god_rays_destroy_pipelines,    VKPT_INIT_RELOAD_SHADER,       0 },
-	{ "godraysI",   vkpt_god_rays_update_images,        vkpt_god_rays_noop,                 VKPT_INIT_SWAPCHAIN_RECREATE,  0 },
 };
-
-// Values returned by pick_surface_format_*
-typedef struct picked_surface_format_s {
-	// Swapchain surface format
-	VkSurfaceFormatKHR surface_fmt;
-	// Swapchain image view format. This will always be an *_SRGB format, while the surface format may not.
-	VkFormat swapchain_view_fmt;
-} picked_surface_format_t;
 
 void debug_output(const char* format, ...);
 static void recreate_swapchain(void);
@@ -225,19 +210,19 @@ static void drs_maxscale_changed(cvar_t *self)
 	Cvar_ClampInteger(self, 50, 200);
 }
 
-static void accumulation_cvar_changed(cvar_t* self)
-{
-	// Reset accumulation rendering on DoF parameter change
-	num_accumulated_frames = 0;
-}
-
-static inline bool extents_equal(VkExtent2D a, VkExtent2D b)
+static inline bool extents_equal(vkpt_extent_t a, vkpt_extent_t b)
 {
 	return a.width == b.width && a.height == b.height;
 }
 
-static VkExtent2D get_render_extent(void)
+static vkpt_extent_t get_render_extent(void)
 {
+	/* A prepared upscaler owns the render extent; the view size and the
+	 * dynamic resolution scale are ignored while it does. */
+	vkpt_extent_t negotiated;
+	if (vkpt_upscaler_negotiate(qvk.extent_unscaled, &negotiated))
+		return negotiated;
+
 	int scale;
 	if(drs_effective_scale)
 	{
@@ -253,7 +238,7 @@ static VkExtent2D get_render_extent(void)
 		}
 	}
 
-	VkExtent2D result;
+	vkpt_extent_t result;
 	result.width = (uint32_t)(qvk.extent_unscaled.width * (float)scale / 100.f);
 	result.height = (uint32_t)(qvk.extent_unscaled.height * (float)scale / 100.f);
 
@@ -262,15 +247,15 @@ static VkExtent2D get_render_extent(void)
 	return result;
 }
 
-static VkExtent2D get_screen_image_extent(void)
+static vkpt_extent_t get_screen_image_extent(void)
 {
-	VkExtent2D result;
+	vkpt_extent_t result;
 	if (cvar_drs_enable->integer)
 	{
 		int image_scale = max(cvar_drs_minscale->integer, cvar_drs_maxscale->integer);
 
-		// In case FSR enable we'll always upscale to 100% and thus need at least the unscaled extent
-		if(vkpt_fsr3_is_requested())
+		// An upscaler always produces the unscaled extent, so the images need at least that
+		if(vkpt_upscaler_is_requested())
 			image_scale = max(image_scale, 100);
 
 		result.width = (uint32_t)(qvk.extent_unscaled.width * (float)image_scale / 100.f);
@@ -287,17 +272,16 @@ static VkExtent2D get_screen_image_extent(void)
 	return result;
 }
 
-void vkpt_reset_accumulation()
+void vkpt_reset_history()
 {
-	num_accumulated_frames = 0;
 	temporal_frame_valid = false;
-	fsr3_failed = false;
+	vkpt_upscaler_reset();
 }
 
-VkResult
+enum RIResult_e
 vkpt_initialize_all(VkptInitFlags_t init_flags)
 {
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	qvk.extent_render = get_render_extent();
 	qvk.extent_screen_images = get_screen_image_extent();
@@ -305,7 +289,7 @@ vkpt_initialize_all(VkptInitFlags_t init_flags)
 	qvk.extent_taa_images.width = max(qvk.extent_screen_images.width, qvk.extent_unscaled.width);
 	qvk.extent_taa_images.height = max(qvk.extent_screen_images.height, qvk.extent_unscaled.height);
 
-	qvk.gpu_slice_width = (qvk.extent_render.width + qvk.device_count - 1) / qvk.device_count;
+	qvk.gpu_slice_width = qvk.extent_render.width;
 
 	for(int i = 0; i < LENGTH(vkpt_initialization); i++) {
 		VkptInit_t *init = vkpt_initialization + i;
@@ -317,7 +301,7 @@ vkpt_initialize_all(VkptInitFlags_t init_flags)
 			continue;
 
 		init->is_initialized = init->initialize
-			? (init->initialize() == VK_SUCCESS)
+			? (init->initialize() == RI_SUCCESS)
 			: 1;
 		assert(init->is_initialized);
 
@@ -328,20 +312,20 @@ vkpt_initialize_all(VkptInitFlags_t init_flags)
 	if ((VKPT_INIT_DEFAULT & init_flags) == init_flags)
 	{
 		if (!initialize_transparency())
-			return VK_RESULT_MAX_ENUM;
+			return RI_FAIL;
 	}
 
 	vkpt_textures_prefetch();
 
 	water_normal_texture = IMG_Find("textures/water_n.tga", IT_SKIN, IF_PERMANENT);
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_destroy_all(VkptInitFlags_t destroy_flags)
 {
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	for(int i = LENGTH(vkpt_initialization) - 1; i >= 0; i--) {
 		VkptInit_t *init = vkpt_initialization + i;
@@ -353,7 +337,7 @@ vkpt_destroy_all(VkptInitFlags_t destroy_flags)
 			continue;
 
 		init->is_initialized = init->destroy
-			? !(init->destroy() == VK_SUCCESS)
+			? !(init->destroy() == RI_SUCCESS)
 			: 0;
 		assert(!init->is_initialized);
 	}
@@ -361,10 +345,9 @@ vkpt_destroy_all(VkptInitFlags_t destroy_flags)
 	if ((VKPT_INIT_DEFAULT & destroy_flags) == destroy_flags)
 	{
 		destroy_transparency();
-		vkpt_light_buffers_destroy();
 	}
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 void
@@ -386,9 +369,6 @@ vkpt_reload_shader(void)
 		pclose(f);
 #endif
 	}
-
-	vkpt_destroy_shader_modules();
-	vkpt_load_shader_modules();
 
 	vkpt_destroy_all(VKPT_INIT_RELOAD_SHADER);
 	vkpt_initialize_all(VKPT_INIT_RELOAD_SHADER);
@@ -414,1319 +394,151 @@ QVK_t qvk = {
 	.frame_counter      = 0,
 };
 
-#define VK_EXTENSION_DO(a) PFN_##a q##a = 0;
-LIST_EXTENSIONS_ACCEL_STRUCT
-LIST_EXTENSIONS_RAY_PIPELINE
-LIST_EXTENSIONS_DEBUG
-LIST_EXTENSIONS_INSTANCE
-#undef VK_EXTENSION_DO
-
-const char *vk_validation_layers[] = {
-	"VK_LAYER_KHRONOS_validation"
-};
-
-const char *vk_requested_instance_extensions[] = {
-	VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
-	VK_EXT_DEBUG_REPORT_EXTENSION_NAME,
-#ifdef VKPT_DEVICE_GROUPS
-	VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME,
-#endif
-};
-
-const char *vk_requested_device_extensions_common[] = {
-	VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-#ifdef VKPT_DEVICE_GROUPS
-	VK_KHR_DEVICE_GROUP_EXTENSION_NAME,
-	VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
-#endif
-};
-
-const char *vk_requested_device_extensions_ray_pipeline[] = {
-	VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
-	VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-	VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
-	VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
-};
-
-const char* vk_requested_device_extensions_ray_query[] = {
-	VK_KHR_RAY_QUERY_EXTENSION_NAME,
-	VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-	VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
-};
-
-#define OPTIONAL_INSTANCE_EXTENSIONS		\
-	VK_OPT_EXT_DO(VK_EXT_SWAPCHAIN_COLOR_SPACE)
-
-enum optional_instance_extension_id
-{
-#define VK_OPT_EXT_DO(ext)	OPT_EXT_ ## ext,
-	OPTIONAL_INSTANCE_EXTENSIONS
-#undef VK_OPT_EXT_DO
-	NUM_OPTIONAL_INSTANCE_EXTENSIONS
-};
-
-static const char *optional_instance_extension_name[NUM_OPTIONAL_INSTANCE_EXTENSIONS] = {
-#define VK_OPT_EXT_DO(ext)	ext ## _EXTENSION_NAME,
-	OPTIONAL_INSTANCE_EXTENSIONS
-#undef VK_OPT_EXT_DO
-};
-
-#ifdef CONFIG_VKPT_NRD
-/* NRD is wrapped through NRI, which refuses to adopt a device without
- * synchronization2 and pushes immutable samplers through push descriptors.
- * If either extension is unavailable, the renderer uses unfiltered
- * compositing for that frame. */
-#define OPTIONAL_DEVICE_EXTENSIONS_NRD				\
-	VK_OPT_EXT_DO(VK_KHR_SYNCHRONIZATION_2)			\
-	VK_OPT_EXT_DO(VK_KHR_PUSH_DESCRIPTOR)
-#else
-#define OPTIONAL_DEVICE_EXTENSIONS_NRD
-#endif
-
-#define OPTIONAL_DEVICE_EXTENSIONS					\
-	VK_OPT_EXT_DO(VK_KHR_LINE_RASTERIZATION)		\
-	VK_OPT_EXT_DO(VK_KHR_SHADER_NON_SEMANTIC_INFO)	\
-	VK_OPT_EXT_DO(VK_EXT_DEBUG_MARKER)				\
-	OPTIONAL_DEVICE_EXTENSIONS_NRD
-
-enum optional_device_extension_id
-{
-#define VK_OPT_EXT_DO(ext)	OPT_EXT_ ## ext,
-	OPTIONAL_DEVICE_EXTENSIONS
-#undef VK_OPT_EXT_DO
-	NUM_OPTIONAL_DEVICE_EXTENSIONS
-};
-
-static const char *optional_device_extension_name[NUM_OPTIONAL_DEVICE_EXTENSIONS] = {
-#define VK_OPT_EXT_DO(ext)	ext ## _EXTENSION_NAME,
-	OPTIONAL_DEVICE_EXTENSIONS
-#undef VK_OPT_EXT_DO
-};
-
-static const VkApplicationInfo vk_app_info = {
-	.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-	.pApplicationName   = "quake 2 pathtracing",
-	.applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-	.pEngineName        = "vkpt",
-	.engineVersion      = VK_MAKE_VERSION(1, 0, 0),
-	.apiVersion         = VK_API_VERSION_1_2,
-};
-
-/* use this to override file names */
-static const char *shader_module_file_names[NUM_QVK_SHADER_MODULES];
-
-void
-get_vk_extension_list(
-		const char *layer,
-		uint32_t *num_extensions,
-		VkExtensionProperties **ext)
-{
-	_VK(vkEnumerateInstanceExtensionProperties(layer, num_extensions, NULL));
-	*ext = malloc(sizeof(**ext) * *num_extensions);
-	_VK(vkEnumerateInstanceExtensionProperties(layer, num_extensions, *ext));
-}
-
-void
-get_vk_layer_list(
-		uint32_t *num_layers,
-		VkLayerProperties **ext)
-{
-	_VK(vkEnumerateInstanceLayerProperties(num_layers, NULL));
-	*ext = malloc(sizeof(**ext) * *num_layers);
-	_VK(vkEnumerateInstanceLayerProperties(num_layers, *ext));
-}
-
-static VKAPI_ATTR VkBool32 VKAPI_CALL
-vk_debug_callback(
-		VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-		VkDebugUtilsMessageTypeFlagsEXT type,
-		const VkDebugUtilsMessengerCallbackDataEXT* callback_data,
-		void *user_data)
-{
-	Com_EPrintf("validation layer %i %i: %s\n", (int32_t)type, (int32_t)severity,  callback_data->pMessage);
-	debug_output("Vulkan error: %s\n", callback_data->pMessage);
-
-	if (callback_data->cmdBufLabelCount)
-	{
-		Com_EPrintf("~~~ ");
-		for (uint32_t i = 0; i < callback_data->cmdBufLabelCount; ++i)
-		{
-			const VkDebugUtilsLabelEXT* label = &callback_data->pCmdBufLabels[i];
-			Com_EPrintf("%s ~ ", label->pLabelName);
-		}
-		Com_EPrintf("\n");
-	}
-
-	if (callback_data->objectCount)
-	{
-		for (uint32_t i = 0; i < callback_data->objectCount; ++i)
-		{
-			const VkDebugUtilsObjectNameInfoEXT* obj = &callback_data->pObjects[i];
-			Com_EPrintf("--- %s %i\n", obj->pObjectName, (int32_t)obj->objectType);
-		}
-	}
-
-	Com_EPrintf("\n");
-	return VK_FALSE;
-}
-
-VkResult
-qvkCreateDebugUtilsMessengerEXT(
-		VkInstance instance,
-		const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
-		const VkAllocationCallbacks* pAllocator,
-		VkDebugUtilsMessengerEXT* pCallback)
-{
-	PFN_vkCreateDebugUtilsMessengerEXT func = (PFN_vkCreateDebugUtilsMessengerEXT)
-		vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
-	if(func)
-		return func(instance, pCreateInfo, pAllocator, pCallback);
-	return VK_ERROR_EXTENSION_NOT_PRESENT;
-}
-
-VkResult
-qvkDestroyDebugUtilsMessengerEXT(
-		VkInstance instance,
-		VkDebugUtilsMessengerEXT callback,
-		const VkAllocationCallbacks* pAllocator)
-{
-	PFN_vkDestroyDebugUtilsMessengerEXT func = (PFN_vkDestroyDebugUtilsMessengerEXT)
-		vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT");
-	if(func) {
-		func(instance, callback, pAllocator);
-		return VK_SUCCESS;
-	}
-	return VK_ERROR_EXTENSION_NOT_PRESENT;
-}
-
-static bool pick_surface_format_hdr(picked_surface_format_t* picked_fmt, const VkSurfaceFormatKHR avail_surface_formats[], size_t num_avail_surface_formats)
-{
-	VkSurfaceFormatKHR acceptable_formats[] = {
-		{ VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT }
-	};
-
-	for(int i = 0; i < LENGTH(acceptable_formats); i++) {
-		for(int j = 0; j < num_avail_surface_formats; j++) {
-			if((acceptable_formats[i].format == avail_surface_formats[j].format)
-				&& (acceptable_formats[i].colorSpace == avail_surface_formats[j].colorSpace)){
-				picked_fmt->surface_fmt = avail_surface_formats[j];
-				picked_fmt->swapchain_view_fmt = avail_surface_formats[j].format;
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-static bool pick_surface_format_sdr(picked_surface_format_t* picked_fmt, const VkSurfaceFormatKHR avail_surface_formats[], size_t num_avail_surface_formats)
-{
-	struct {
-		VkFormat format;
-		VkFormat swapchain_view_fmt;
-	} acceptable_formats[] = {
-		{VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB},
-		{VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB},
-		{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB},
-		{VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB},
-	};
-
-	for(int i = 0; i < LENGTH(acceptable_formats); i++) {
-		for(int j = 0; j < num_avail_surface_formats; j++) {
-			if(acceptable_formats[i].format == avail_surface_formats[j].format) {
-				picked_fmt->surface_fmt = avail_surface_formats[j];
-				picked_fmt->swapchain_view_fmt = acceptable_formats[i].swapchain_view_fmt;
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-VkResult
+enum RIResult_e
 create_swapchain(void)
 {
-	num_accumulated_frames = 0;
+	if (qvk.draw_width == 0 || qvk.draw_height == 0)
+		return RI_SUCCESS;
 
-	/* create swapchain (query details and ignore them afterwards :-) )*/
-	VkSurfaceCapabilitiesKHR surf_capabilities;
-	vkGetPhysicalDeviceSurfaceCapabilitiesKHR(qvk.physical_device, qvk.surface, &surf_capabilities);
-
-	if (surf_capabilities.currentExtent.width == 0 || surf_capabilities.currentExtent.height == 0)
-		return VK_SUCCESS;
-
-	uint32_t num_formats = 0;
-	vkGetPhysicalDeviceSurfaceFormatsKHR(qvk.physical_device, qvk.surface, &num_formats, NULL);
-	VkSurfaceFormatKHR *avail_surface_formats = alloca(sizeof(VkSurfaceFormatKHR) * num_formats);
-	vkGetPhysicalDeviceSurfaceFormatsKHR(qvk.physical_device, qvk.surface, &num_formats, avail_surface_formats);
-	/* Com_Printf("num surface formats: %d\n", num_formats);
-
-	Com_Printf("available surface formats:\n");
-	for(int i = 0; i < num_formats; i++)
-		Com_Printf("  %s\n", vk_format_to_string(avail_surface_formats[i].format)); */ 
-
-
-	picked_surface_format_t picked_format;
-	bool surface_format_found = false;
-	if(cvar_hdr->integer != 0) {
-		surface_format_found = qvk.supports_colorspace && pick_surface_format_hdr(&picked_format, avail_surface_formats, num_formats);
-		qvk.surf_is_hdr = surface_format_found;
-		if(!surface_format_found) {
-			Com_WPrintf("HDR was requested but no supported surface format was found.\n");
-			Cvar_SetByVar(cvar_hdr, "0", FROM_CODE);
-			}
-	} else {
+	qvk.surf_is_hdr = cvar_hdr->integer != 0;
+	if (qvk.surf_is_hdr && !vkpt_ri_supports_hdr()) {
+		Com_WPrintf("HDR was requested but no supported surface format was found.\n");
+		Cvar_SetByVar(cvar_hdr, "0", FROM_CODE);
 		qvk.surf_is_hdr = false;
 	}
-	if(!surface_format_found) {
-		// HDR disabled, or fallback to SDR
-		surface_format_found = pick_surface_format_sdr(&picked_format, avail_surface_formats, num_formats);
-	}
-	if(!surface_format_found) {
-		Com_EPrintf("no acceptable surface format available!\n");
-		return 1;
-	}
-	qvk.surf_format = picked_format.surface_fmt;
+	qvk.surf_vsync = cvar_vsync->integer != 0;
 
-	uint32_t num_present_modes = 0;
-	vkGetPhysicalDeviceSurfacePresentModesKHR(qvk.physical_device, qvk.surface, &num_present_modes, NULL);
-	VkPresentModeKHR *avail_present_modes = alloca(sizeof(VkPresentModeKHR) * num_present_modes);
-	vkGetPhysicalDeviceSurfacePresentModesKHR(qvk.physical_device, qvk.surface, &num_present_modes, avail_present_modes);
-	bool immediate_mode_available = false;
-
-	for (int i = 0; i < num_present_modes; i++) {
-		if (avail_present_modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
-			immediate_mode_available = true;
-			break;
-		}
-	}
-
-	qvk.surf_vsync = (cvar_vsync->integer != 0);
-
-	if (qvk.surf_vsync) {
-		qvk.present_mode = VK_PRESENT_MODE_FIFO_KHR;
-	} else if (immediate_mode_available) {
-		qvk.present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-	} else {
-		qvk.present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-	}
-
-	if(surf_capabilities.currentExtent.width != ~0u) {
-		qvk.extent_unscaled = surf_capabilities.currentExtent;
-	}
-	else {
-		qvk.extent_unscaled.width = min(surf_capabilities.maxImageExtent.width, qvk.draw_width);
-		qvk.extent_unscaled.height = min(surf_capabilities.maxImageExtent.height, qvk.draw_height);
-
-		qvk.extent_unscaled.width = max(surf_capabilities.minImageExtent.width, qvk.extent_unscaled.width);
-		qvk.extent_unscaled.height = max(surf_capabilities.minImageExtent.height, qvk.extent_unscaled.height);
-	}
-
-	uint32_t num_images = max(surf_capabilities.minImageCount, 2);
-	if(surf_capabilities.maxImageCount > 0)
-		num_images = min(num_images, surf_capabilities.maxImageCount);
-
-	VkSwapchainCreateInfoKHR swpch_create_info = {
-		.sType                 = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-		.surface               = qvk.surface,
-		.minImageCount         = num_images,
-		.imageFormat           = qvk.surf_format.format,
-		.imageColorSpace       = qvk.surf_format.colorSpace,
-		.imageExtent           = qvk.extent_unscaled,
-		.imageArrayLayers      = 1, /* only needs to be changed for stereoscopic rendering */ 
-		.imageUsage            = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-							   | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-							   | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		.imageSharingMode      = VK_SHARING_MODE_EXCLUSIVE, /* VK_SHARING_MODE_CONCURRENT if not using same queue */
-		.queueFamilyIndexCount = 0,
-		.pQueueFamilyIndices   = NULL,
-		.preTransform          = surf_capabilities.currentTransform,
-		.compositeAlpha        = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, /* no alpha for window transparency */
-		.presentMode           = qvk.present_mode,
-		.clipped               = VK_FALSE, /* do not render pixels that are occluded by other windows */
-		//.clipped               = VK_TRUE, /* do not render pixels that are occluded by other windows */
-		.oldSwapchain          = VK_NULL_HANDLE, /* need to provide previous swapchain in case of window resize */
+	/* The swapchain, its image views and the semaphores used to acquire and
+	 * present belong to RI, and so does the choice of the surface format. */
+	const vkpt_ri_swapchain_desc_t desc = {
+		.hdr    = qvk.surf_is_hdr,
+		.vsync  = qvk.surf_vsync,
+		.width  = qvk.draw_width,
+		.height = qvk.draw_height,
 	};
-
-	if(vkCreateSwapchainKHR(qvk.device, &swpch_create_info, NULL, &qvk.swap_chain) != VK_SUCCESS) {
+	struct RISwapchain *swapchain = vkpt_ri_create_swapchain(&desc);
+	if (!swapchain) {
 		Com_EPrintf("error creating swapchain\n");
-		return 1;
+		return RI_FAIL;
 	}
 
-	vkGetSwapchainImagesKHR(qvk.device, qvk.swap_chain, &qvk.num_swap_chain_images, NULL);
-	assert(qvk.num_swap_chain_images);
-	qvk.swap_chain_images = malloc(qvk.num_swap_chain_images * sizeof(*qvk.swap_chain_images));
-	vkGetSwapchainImagesKHR(qvk.device, qvk.swap_chain, &qvk.num_swap_chain_images, qvk.swap_chain_images);
+	qvk.swapchain = swapchain;
+	qvk.extent_unscaled.width = swapchain->width;
+	qvk.extent_unscaled.height = swapchain->height;
 
-	qvk.swap_chain_image_views = malloc(qvk.num_swap_chain_images * sizeof(*qvk.swap_chain_image_views));
-	for(int i = 0; i < qvk.num_swap_chain_images; i++) {
-		VkImageViewCreateInfo img_create_info = {
-			.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-			.image      = qvk.swap_chain_images[i],
-			.viewType   = VK_IMAGE_VIEW_TYPE_2D,
-			.format     = picked_format.swapchain_view_fmt,
-#if 1
-			.components = {
-				VK_COMPONENT_SWIZZLE_R,
-				VK_COMPONENT_SWIZZLE_G,
-				VK_COMPONENT_SWIZZLE_B,
-				VK_COMPONENT_SWIZZLE_A
-			},
-#endif
-			.subresourceRange = {
-				.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-				.baseMipLevel   = 0,
-				.levelCount     = 1,
-				.baseArrayLayer = 0,
-				.layerCount     = 1
-			}
-		};
-
-		if(vkCreateImageView(qvk.device, &img_create_info, NULL, qvk.swap_chain_image_views + i) != VK_SUCCESS) {
-			Com_EPrintf("error creating image view!");
-
-			free(qvk.swap_chain_image_views);
-			qvk.swap_chain_image_views = NULL;
-
-			free(qvk.swap_chain_images);
-			qvk.swap_chain_images = NULL;
-
-			qvk.num_swap_chain_images = 0;
-			return 1;
-		}
-	}
-
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	for (int image_index = 0; image_index < qvk.num_swap_chain_images; image_index++)
-	{
-		IMAGE_BARRIER(cmd_buf,
-			.image = qvk.swap_chain_images[image_index],
-			.subresourceRange = {
-				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-				.baseMipLevel = 0,
-				.levelCount = 1,
-				.baseArrayLayer = 0,
-				.layerCount = 1
-			},
-			.srcAccessMask = 0,
-			.dstAccessMask = 0,
-			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-		);
-	}
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-	vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
-create_command_pool_and_fences(void)
+enum RIResult_e
+create_command_rings_and_timelines(void)
 {
-	VkCommandPoolCreateInfo cmd_pool_create_info = {
-		.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-		.queueFamilyIndex = qvk.queue_idx_graphics,
-		.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-	};
+	/* The command pools and their command buffers belong to RI:
+	 * one ring per queue, with one pool per frame in flight. */
+	qvk.cmd_buffers_graphics.ring = vkpt_ri_ring_create(false, MAX_FRAMES_IN_FLIGHT);
+	qvk.cmd_buffers_transfer.ring = vkpt_ri_ring_create(true, MAX_FRAMES_IN_FLIGHT);
+	if (!qvk.cmd_buffers_graphics.ring || !qvk.cmd_buffers_transfer.ring)
+		return RI_FAIL;
 
-	/* command pool and buffers */
-	_VK(vkCreateCommandPool(qvk.device, &cmd_pool_create_info, NULL, &qvk.cmd_buffers_graphics.command_pool));
-	
-	cmd_pool_create_info.queueFamilyIndex = qvk.queue_idx_transfer;
-	_VK(vkCreateCommandPool(qvk.device, &cmd_pool_create_info, NULL, &qvk.cmd_buffers_transfer.command_pool));
+	ri_timeline_init(&qvk.timeline_transfer, vkpt_ri_device());
+	ri_timeline_init(&qvk.timeline_trace, vkpt_ri_device());
+	ri_timeline_init(&qvk.timeline_frame, vkpt_ri_device());
+	memset(qvk.frame_end, 0, sizeof(qvk.frame_end));
 
-	/* fences and semaphores */
-	for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
-	{
-		for (int gpu = 0; gpu < qvk.device_count; gpu++)
-		{
-			semaphore_group_t* group = &qvk.semaphores[frame][gpu];
-
-			VkSemaphoreCreateInfo semaphore_info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-		
-			_VK(vkCreateSemaphore(qvk.device, &semaphore_info, NULL, &group->image_available));
-			_VK(vkCreateSemaphore(qvk.device, &semaphore_info, NULL, &group->render_finished));
-			_VK(vkCreateSemaphore(qvk.device, &semaphore_info, NULL, &group->transfer_finished));
-			_VK(vkCreateSemaphore(qvk.device, &semaphore_info, NULL, &group->trace_finished));
-
-			ATTACH_LABEL_VARIABLE(group->image_available, SEMAPHORE);
-			ATTACH_LABEL_VARIABLE(group->render_finished, SEMAPHORE);
-			ATTACH_LABEL_VARIABLE(group->transfer_finished, SEMAPHORE);
-			ATTACH_LABEL_VARIABLE(group->trace_finished, SEMAPHORE);
-
-			group->trace_signaled = false;
-		}
-	}
-
-	VkFenceCreateInfo fence_info = {
-		.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-		.flags = VK_FENCE_CREATE_SIGNALED_BIT, /* fence's initial state set to be signaled
-												  to make program not hang */
-	};
-	for(int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-		_VK(vkCreateFence(qvk.device, &fence_info, NULL, qvk.fences_frame_sync + i));
-		ATTACH_LABEL_VARIABLE(qvk.fences_frame_sync[i], FENCE);
-	}
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
-
-static void
-append_string_list(const char** dst, uint32_t* dst_count, uint32_t dst_capacity, const char** src, uint32_t src_count)
-{
-	assert(*dst_count + src_count <= dst_capacity);
-	dst += *dst_count;
-	memcpy((void*)dst, src, sizeof(char*) * src_count);
-	*dst_count += src_count;
-}
-
-bool
-init_vulkan(void)
-{
-	Com_Printf("----- init_vulkan -----\n");
-
-	/* layers */
-	get_vk_layer_list(&qvk.num_layers, &qvk.layers);
-	Com_Printf("Available Vulkan layers: \n");
-	for(int i = 0; i < qvk.num_layers; i++) {
-		Com_Printf("  %s\n", qvk.layers[i].layerName);
-	}
-	
-	/* instance extensions */
-
-	if (!SDL_Vulkan_GetInstanceExtensions(qvk.window, &qvk.num_sdl2_extensions, NULL)) {
-		Com_EPrintf("Couldn't get SDL2 Vulkan extension count\n");
-		return false;
-	}
-
-	qvk.sdl2_extensions = malloc(sizeof(char*) * qvk.num_sdl2_extensions);
-	if (!SDL_Vulkan_GetInstanceExtensions(qvk.window, &qvk.num_sdl2_extensions, qvk.sdl2_extensions)) {
-		Com_EPrintf("Couldn't get SDL2 Vulkan extensions\n");
-		return false;
-	}
-
-	Com_Printf("Vulkan instance extensions required by SDL2: \n");
-	for (int i = 0; i < qvk.num_sdl2_extensions; i++) {
-		Com_Printf("  %s\n", qvk.sdl2_extensions[i]);
-	}
-
-	int num_inst_ext_max = qvk.num_sdl2_extensions + LENGTH(vk_requested_instance_extensions) + NUM_OPTIONAL_INSTANCE_EXTENSIONS;
-	const char **ext = alloca(sizeof(const char *) * num_inst_ext_max);
-	int num_inst_ext_combined = 0;
-	memcpy(ext + num_inst_ext_combined, qvk.sdl2_extensions, qvk.num_sdl2_extensions * sizeof(*qvk.sdl2_extensions));
-	num_inst_ext_combined += qvk.num_sdl2_extensions;
-	memcpy(ext + num_inst_ext_combined, vk_requested_instance_extensions, sizeof(vk_requested_instance_extensions));
-	num_inst_ext_combined += LENGTH(vk_requested_instance_extensions);
-
-	bool available_optional_instance_extensions[NUM_OPTIONAL_INSTANCE_EXTENSIONS] = { false };
-
-	get_vk_extension_list(NULL, &qvk.num_extensions, &qvk.extensions); /* valid here? */
-	int num_inst_ext_required = num_inst_ext_combined;
-	Com_Printf("Supported Vulkan instance extensions: \n");
-	for(int i = 0; i < qvk.num_extensions; i++) {
-		int requested = 0;
-		for(int j = 0; j < num_inst_ext_required; j++) {
-			if(!strcmp(qvk.extensions[i].extensionName, ext[j])) {
-				requested = 1;
-				break;
-			}
-		}
-		for(int j = 0; j < NUM_OPTIONAL_INSTANCE_EXTENSIONS; j++) {
-			const char *ext_name = optional_instance_extension_name[j];
-			if(!strcmp(qvk.extensions[i].extensionName, ext_name)) {
-				requested = 1;
-				ext[num_inst_ext_combined++] = ext_name;
-				available_optional_instance_extensions[j] = true;
-				break;
-			}
-		}
-		Com_Printf("  %s%s\n", qvk.extensions[i].extensionName, requested ? " (requested)" : "");
-	}
-
-	/* create instance */
-	VkInstanceCreateInfo inst_create_info = {
-		.sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-		.pApplicationInfo        = &vk_app_info,
-		.enabledExtensionCount   = num_inst_ext_combined,
-		.ppEnabledExtensionNames = (const char * const*)ext,
-	};
-
-	qvk.enable_validation = false;
-
-	if (cvar_vk_validation->integer)
-	{
-		inst_create_info.ppEnabledLayerNames = vk_validation_layers;
-		inst_create_info.enabledLayerCount = LENGTH(vk_validation_layers);
-		qvk.enable_validation = true;
-	}
-
-	VkResult result = vkCreateInstance(&inst_create_info, NULL, &qvk.instance);
-
-	if (result == VK_ERROR_LAYER_NOT_PRESENT)
-	{
-		Com_WPrintf("Vulkan validation layer is requested through cvar %s but is not available.\n", cvar_vk_validation->name);
-
-		// Try again, this time without the validation layer
-
-		inst_create_info.enabledLayerCount = 0;
-		result = vkCreateInstance(&inst_create_info, NULL, &qvk.instance);
-		qvk.enable_validation = false;
-	}
-	else if (cvar_vk_validation->integer)
-	{
-		Com_WPrintf("Vulkan validation layer is enabled, expect degraded game performance.\n");
-	}
-
-	if (result != VK_SUCCESS)
-	{
-		Com_Error(ERR_FATAL, "Failed to initialize a Vulkan instance.\nError code: %s", qvk_result_to_string(result));
-		return false;
-	}
-
-#define VK_EXTENSION_DO(a) \
-		q##a = (PFN_##a) vkGetInstanceProcAddr(qvk.instance, #a); \
-		if (!q##a) { Com_EPrintf("warning: could not load instance function %s\n", #a); }
-	LIST_EXTENSIONS_INSTANCE
-#undef VK_EXTENSION_DO
-
-	/* setup debug callback */
-	VkDebugUtilsMessengerCreateInfoEXT dbg_create_info = {
-		.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
-		.messageSeverity =
-			VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
-			| VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-		.messageType =
-			  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
-			| VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
-		.pfnUserCallback = vk_debug_callback,
-		.pUserData = NULL
-	};
-
-	_VK(qvkCreateDebugUtilsMessengerEXT(qvk.instance, &dbg_create_info, NULL, &qvk.dbg_messenger));
-
-	/* create surface */
-	if(!SDL_Vulkan_CreateSurface(qvk.window, qvk.instance, &qvk.surface)) {
-		Com_EPrintf("SDL2 could not create a surface!\n");
-		return false;
-	}
-
-	/* pick physical device (iterate over all but pick device 0 anyways) */
-	uint32_t num_devices = 0;
-	_VK(vkEnumeratePhysicalDevices(qvk.instance, &num_devices, NULL));
-	if(num_devices == 0)
-		return false;
-	VkPhysicalDevice *devices = alloca(sizeof(VkPhysicalDevice) *num_devices);
-	_VK(vkEnumeratePhysicalDevices(qvk.instance, &num_devices, devices));
-
-#ifdef VKPT_DEVICE_GROUPS
-	uint32_t num_device_groups = 0;
-
-	if (cvar_sli->integer)
-		_VK(vkEnumeratePhysicalDeviceGroups(qvk.instance, &num_device_groups, NULL));
-
-	VkDeviceGroupDeviceCreateInfo device_group_create_info;
-	VkPhysicalDeviceGroupProperties device_group_info;
-	device_group_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
-	device_group_info.pNext = NULL;
-
-	if(num_device_groups > 0) {
-		// we always use the first group
-		num_device_groups = 1;
-		_VK(vkEnumeratePhysicalDeviceGroups(qvk.instance, &num_device_groups, &device_group_info));
-
-		if (device_group_info.physicalDeviceCount > VKPT_MAX_GPUS)
-		{
-			Com_EPrintf("SLI: device group 0 has %d devices, which is more than maximum supported count (%d).\n",
-				device_group_info.physicalDeviceCount, VKPT_MAX_GPUS);
-			return false;
-		}
-
-		device_group_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO;
-		device_group_create_info.pNext = NULL;
-		device_group_create_info.physicalDeviceCount = device_group_info.physicalDeviceCount;
-		device_group_create_info.pPhysicalDevices = device_group_info.physicalDevices;
-
-		qvk.device_count = device_group_create_info.physicalDeviceCount;
-		for(int i = 0; i < qvk.device_count; i++) {
-			qvk.device_group_physical_devices[i] = device_group_create_info.pPhysicalDevices[i];
-		}
-		Com_Printf("SLI: using device group 0 with %d device(s).\n", qvk.device_count);
-	}
-	else
-	{
-		qvk.device_count = 1;
-		if (!cvar_sli->integer)
-			Com_Printf("SLI: multi-GPU support disabled through the 'sli' console variable.\n");
-		else
-			Com_Printf("SLI: no device groups found, using a single device.\n");
-	}
-#else
-	qvk.device_count = 1;
-#endif
-
-	int picked_device_with_ray_pipeline = -1;
-	int picked_device_with_ray_query = -1;
-	VkDriverId picked_driver_ray_query = VK_DRIVER_ID_MAX_ENUM;
-	qvk.use_ray_query = false;
-
-	for(int i = 0; i < num_devices; i++) 
-	{
-		VkPhysicalDeviceDriverProperties driver_properties = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
-			.pNext = NULL
-		};
-
-		VkPhysicalDeviceProperties2 dev_properties2 = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-			.pNext = &driver_properties
-		};
-		vkGetPhysicalDeviceProperties2(devices[i], &dev_properties2);
-
-		VkPhysicalDeviceFeatures dev_features;
-		vkGetPhysicalDeviceFeatures(devices[i], &dev_features);
-
-		Com_Printf("Physical device %d: %s\n", i, dev_properties2.properties.deviceName);
-
-		uint32_t num_ext;
-		vkEnumerateDeviceExtensionProperties(devices[i], NULL, &num_ext, NULL);
-
-		VkExtensionProperties *ext_properties = alloca(sizeof(VkExtensionProperties) * num_ext);
-		vkEnumerateDeviceExtensionProperties(devices[i], NULL, &num_ext, ext_properties);
-
-		Com_Printf("Supported Vulkan device extensions:\n");
-		for(int j = 0; j < num_ext; j++) 
-		{
-			Com_Printf("  %s\n", ext_properties[j].extensionName);
-
-			if(!strcmp(ext_properties[j].extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) 
-			{
-				if (picked_device_with_ray_pipeline < 0)
-				{
-					picked_device_with_ray_pipeline = i;
-				}
-			}
-
-			if (!strcmp(ext_properties[j].extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME))
-			{
-				if (picked_device_with_ray_query < 0)
-				{
-					picked_device_with_ray_query = i;
-					picked_driver_ray_query = driver_properties.driverID;
-				}
-			}
-		}
-	}
-
-	int picked_device = -1;
-
-	if (!Q_strcasecmp(cvar_ray_tracing_api->string, "query") && picked_device_with_ray_query >= 0)
-	{
-		qvk.use_ray_query = true;
-		picked_device = picked_device_with_ray_query;
-	}
-	else if (!Q_strcasecmp(cvar_ray_tracing_api->string, "pipeline") && picked_device_with_ray_pipeline >= 0)
-	{
-		qvk.use_ray_query = false;
-		picked_device = picked_device_with_ray_pipeline;
-	}
-	
-	if (picked_device < 0)
-	{
-		if (Q_strcasecmp(cvar_ray_tracing_api->string, "auto"))
-		{
-			Com_WPrintf("Requested Ray Tracing API (%s) is not available, switching to automatic selection.\n", cvar_ray_tracing_api->string);
-		}
-
-		if (picked_driver_ray_query == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
-		{
-			// Prefer KHR_ray_query on NVIDIA drivers, if available.
-			qvk.use_ray_query = true;
-			picked_device = picked_device_with_ray_query;
-		}
-		else if (picked_device_with_ray_pipeline >= 0)
-		{
-			// Prefer KHR_ray_tracing_pipeline otherwise
-			qvk.use_ray_query = false;
-			picked_device = picked_device_with_ray_pipeline;
-		}
-		else if (picked_device_with_ray_query >= 0)
-		{
-			qvk.use_ray_query = true;
-			picked_device = picked_device_with_ray_query;
-		}
-	}
-
-	if (picked_device < 0)
-	{
-		Com_Error(ERR_FATAL, "No ray tracing capable GPU found.");
-	}
-
-	qvk.physical_device = devices[picked_device];
-
-	{
-		VkPhysicalDeviceDriverProperties driver_properties = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
-			.pNext = NULL
-		};
-
-		VkPhysicalDeviceProperties2 dev_properties2 = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-			.pNext = &driver_properties
-		};
-
-		vkGetPhysicalDeviceProperties2(devices[picked_device], &dev_properties2);
-
-		// Store the timestamp period to get correct profiler results
-		qvk.timestampPeriod = dev_properties2.properties.limits.timestampPeriod;
-
-		Com_Printf("Picked physical device %d: %s\n", picked_device, dev_properties2.properties.deviceName);
-		Com_Printf("Using %s\n", (qvk.use_ray_query ? VK_KHR_RAY_QUERY_EXTENSION_NAME : VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
 
 #ifdef _WIN32
-		if (dev_properties2.properties.vendorID == 0x10de) // NVIDIA vendor ID
-		{
-			uint32_t driver_major = (dev_properties2.properties.driverVersion >> 22) & 0x3ff;
-			uint32_t driver_minor = (dev_properties2.properties.driverVersion >> 14) & 0xff;
+static void
+check_driver_version(const struct RIPhysicalAdapter *adapter)
+{
+	const uint32_t *driver = adapter->driverVersion;
 
-			Com_Printf("NVIDIA GPU detected. Driver version: %u.%02u\n", driver_major, driver_minor);
-			
-			uint32_t required_major = 0;
-			uint32_t required_minor = 0;
-			int nfields = sscanf(cvar_min_driver_version_nvidia->string, "%u.%u", &required_major, &required_minor);
-			if (nfields == 2)
-			{
-				if (driver_major < required_major || driver_major == required_major && driver_minor < required_minor)
-				{
-					Com_Error(ERR_FATAL, "This game requires NVIDIA Graphics Driver version to be at least %u.%02u, "
-						"while the installed version is %u.%02u.\nPlease update the NVIDIA Graphics Driver.",
-						required_major, required_minor, driver_major, driver_minor);
-				}
-			}
-		}
-		else if (driver_properties.driverID == VK_DRIVER_ID_AMD_PROPRIETARY)
-		{
-			Com_Printf("AMD GPU detected. Driver version: %s\n", driver_properties.driverInfo);
-
-			uint32_t present_major = 0;
-			uint32_t present_minor = 0;
-			uint32_t present_patch = 0;
-			int nfields_present = sscanf(driver_properties.driverInfo, "%u.%u.%u", &present_major, &present_minor, &present_patch);
-
-			uint32_t required_major = 0;
-			uint32_t required_minor = 0;
-			uint32_t required_patch = 0;
-			int nfields_required = sscanf(cvar_min_driver_version_amd->string, "%u.%u.%u", &required_major, &required_minor, &required_patch);
-
-			if (nfields_present == 3 && nfields_required == 3)
-			{
-				if (present_major < required_major || present_major == required_major && present_minor < required_minor || present_major == required_major && present_minor == required_minor && present_patch < required_patch)
-				{
-					Com_Error(ERR_FATAL, "This game requires AMD Radeon Software version to be at least %s, while the installed version is %s.\nPlease update the AMD Radeon Software.",
-						cvar_min_driver_version_amd->string, driver_properties.driverInfo);
-				}
-			}
-		}
-#endif
-	}
-
-	// Collect available "optional" extensions
-	bool available_optional_device_extensions[NUM_OPTIONAL_DEVICE_EXTENSIONS] = { false };
+	if (adapter->vendor == RI_NVIDIA)
 	{
-		uint32_t num_ext;
-		vkEnumerateDeviceExtensionProperties(qvk.physical_device, NULL, &num_ext, NULL);
+		Com_Printf("NVIDIA GPU detected. Driver version: %u.%02u\n", driver[0], driver[1]);
 
-		VkExtensionProperties *ext_properties = alloca(sizeof(VkExtensionProperties) * num_ext);
-		vkEnumerateDeviceExtensionProperties(qvk.physical_device, NULL, &num_ext, ext_properties);
+		uint32_t required_major = 0;
+		uint32_t required_minor = 0;
+		int nfields = sscanf(cvar_min_driver_version_nvidia->string, "%u.%u", &required_major, &required_minor);
+		if (nfields == 2 && (driver[0] < required_major || (driver[0] == required_major && driver[1] < required_minor)))
+		{
+			Com_Error(ERR_FATAL, "This game requires NVIDIA Graphics Driver version to be at least %u.%02u, "
+				"while the installed version is %u.%02u.\nPlease update the NVIDIA Graphics Driver.",
+				required_major, required_minor, driver[0], driver[1]);
+		}
+	}
+	else if (adapter->isAMDProprietaryDriver)
+	{
+		Com_Printf("AMD GPU detected. Driver version: %s\n", adapter->driverInfo);
 
-		for (int test_ext = 0; test_ext < NUM_OPTIONAL_DEVICE_EXTENSIONS; test_ext++) {
-			for (uint32_t dev_ext = 0; dev_ext < num_ext; dev_ext++) {
-				if(strcmp(ext_properties[dev_ext].extensionName, optional_device_extension_name[test_ext]) == 0) {
-					available_optional_device_extensions[test_ext] = true;
-					break;
-				}
+		uint32_t present[3] = { 0 }, required[3] = { 0 };
+		int nfields_present = sscanf(adapter->driverInfo, "%u.%u.%u", &present[0], &present[1], &present[2]);
+		int nfields_required = sscanf(cvar_min_driver_version_amd->string, "%u.%u.%u", &required[0], &required[1], &required[2]);
+
+		if (nfields_present == 3 && nfields_required == 3)
+		{
+			int i = 0;
+			while (i < 2 && present[i] == required[i])
+				i++;
+			if (present[i] < required[i])
+			{
+				Com_Error(ERR_FATAL, "This game requires AMD Radeon Software version to be at least %s, while the installed version is %s.\nPlease update the AMD Radeon Software.",
+					cvar_min_driver_version_amd->string, adapter->driverInfo);
 			}
 		}
 	}
-
-	// Query device 16-bit float capabilities
-	VkPhysicalDevice16BitStorageFeatures features_16bit_storage = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-	};
-#ifdef CONFIG_VKPT_NRD
-	bool nrd_shader_features = false;
-	VkPhysicalDeviceSynchronization2FeaturesKHR sync2_features = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR,
-	};
+}
 #endif
-	{
-		VkPhysicalDeviceVulkan12Features device_features_1_2 = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-			.pNext = &features_16bit_storage
-		};
-		VkPhysicalDeviceFeatures2 device_features = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR,
-			.pNext = &device_features_1_2
-		};
-		VkPhysicalDeviceLineRasterizationFeaturesKHR device_features_lines = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR,
-		};
-		if (available_optional_device_extensions[OPT_EXT_VK_KHR_LINE_RASTERIZATION]) {
-			device_features_lines.pNext = device_features.pNext;
-			device_features.pNext = &device_features_lines;
-		}
-	#ifdef CONFIG_VKPT_NRD
-		if (available_optional_device_extensions[OPT_EXT_VK_KHR_SYNCHRONIZATION_2]) {
-			sync2_features.pNext = device_features.pNext;
-			device_features.pNext = &sync2_features;
-		}
-	#endif
-		vkGetPhysicalDeviceFeatures2(qvk.physical_device, &device_features);
-		#ifdef CONFIG_VKPT_NRD
-        nrd_shader_features = device_features_1_2.descriptorBindingPartiallyBound
-            && device_features.features.shaderStorageImageWriteWithoutFormat
-            && device_features.features.shaderStorageImageReadWithoutFormat;
+
+static bool
+init_device(void)
+{
+	char error[256];
+
+	bool validation = false;
+#if (!VKPT_USE_METAL)
+	validation = cvar_vk_validation->integer != 0;
 #endif
-        qvk.supports_fp16 = device_features_1_2.shaderFloat16 && features_16bit_storage.storageBuffer16BitAccess;
-		qvk.supports_debug_lines = device_features.features.fillModeNonSolid && device_features.features.wideLines;
-		qvk.supports_smooth_lines = qvk.supports_debug_lines && device_features_lines.smoothLines;
-	}
-	Com_Printf("FP16 support: %s\n", qvk.supports_fp16 ? "yes" : "no");
-	Com_Printf("Debug lines support: %s%s\n", qvk.supports_debug_lines ? "yes" : "no", qvk.supports_smooth_lines ? " (smooth)" : "");
-
-	vkGetPhysicalDeviceMemoryProperties(qvk.physical_device, &qvk.mem_properties);
-
-	/* queue family and create physical device */
-	uint32_t num_queue_families = 0;
-	vkGetPhysicalDeviceQueueFamilyProperties(qvk.physical_device, &num_queue_families, NULL);
-	VkQueueFamilyProperties *queue_families = alloca(sizeof(VkQueueFamilyProperties) * num_queue_families);
-	vkGetPhysicalDeviceQueueFamilyProperties(qvk.physical_device, &num_queue_families, queue_families);
-
-	// Com_Printf("num queue families: %d\n", num_queue_families);
-
-	qvk.queue_idx_graphics = -1;
-	qvk.queue_idx_transfer = -1;
-
-	for(int i = 0; i < num_queue_families; i++) {
-		if(!queue_families[i].queueCount)
-			continue;
-		VkBool32 present_support = 0;
-		vkGetPhysicalDeviceSurfaceSupportKHR(qvk.physical_device, i, qvk.surface, &present_support);
-
-		const int supports_graphics = queue_families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT;
-		const int supports_compute = queue_families[i].queueFlags & VK_QUEUE_COMPUTE_BIT;
-		const int supports_transfer = queue_families[i].queueFlags & VK_QUEUE_TRANSFER_BIT;
-
-		if(supports_graphics && supports_compute && qvk.queue_idx_graphics < 0) {
-			if(!present_support)
-				continue;
-			qvk.queue_idx_graphics = i;
-		}
-		if(supports_transfer && (qvk.queue_idx_transfer < 0 || qvk.queue_idx_graphics == qvk.queue_idx_transfer)) {
-			qvk.queue_idx_transfer = i;
-		}
-	}
-
-	if(qvk.queue_idx_graphics < 0 || qvk.queue_idx_transfer < 0) {
-		Com_Error(ERR_FATAL, "Could not find a suitable Vulkan queue family!\n");
+	if (!vkpt_ri_create_device(validation, error, sizeof(error))) {
+		Com_Error(ERR_FATAL, "%s", error);
 		return false;
 	}
-	
-	float queue_priorities = 1.0f;
-	int num_create_queues = 0;
-	VkDeviceQueueCreateInfo queue_create_info[3];
-
-	{
-		VkDeviceQueueCreateInfo q = {
-			.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-			.queueCount       = 1,
-			.pQueuePriorities = &queue_priorities,
-			.queueFamilyIndex = qvk.queue_idx_graphics,
-		};
-
-		queue_create_info[num_create_queues++] = q;
-	};
-	if(qvk.queue_idx_transfer != qvk.queue_idx_graphics) {
-		VkDeviceQueueCreateInfo q = {
-			.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-			.queueCount       = 1,
-			.pQueuePriorities = &queue_priorities,
-			.queueFamilyIndex = qvk.queue_idx_transfer,
-		};
-		queue_create_info[num_create_queues++] = q;
-	};
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1) {
-		features_16bit_storage.pNext = &device_group_create_info;
-	}
+#ifdef _WIN32
+	check_driver_version(&vkpt_ri_device()->physicalAdapter);
 #endif
 
-	VkPhysicalDeviceAccelerationStructureFeaturesKHR physical_device_as_features = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
-		.pNext = &features_16bit_storage,
-		.accelerationStructure = VK_TRUE,
-	};
-
-	VkPhysicalDeviceRayTracingPipelineFeaturesKHR physical_device_rt_pipeline_features = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
-		.pNext = &physical_device_as_features,
-		.rayTracingPipeline = VK_TRUE
-	};
-
-	VkPhysicalDeviceRayQueryFeaturesKHR physical_device_ray_query_features = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
-		.pNext = &physical_device_as_features,
-		.rayQuery = VK_TRUE
-	};
-
-	VkPhysicalDeviceVulkan12Features device_features_vk12 = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-		.descriptorIndexing = VK_TRUE,
-		.shaderFloat16 = qvk.supports_fp16,
-		.shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
-		.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE,
-		.runtimeDescriptorArray = VK_TRUE,
-		.samplerFilterMinmax = VK_TRUE,
-		.bufferDeviceAddress = VK_TRUE,
-		.bufferDeviceAddressMultiDevice = qvk.device_count > 1 ? VK_TRUE : VK_FALSE,
-	};
-	VkPhysicalDeviceFeatures2 device_features = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR,
-		.pNext = &device_features_vk12,
-		.features = {
-			.robustBufferAccess = VK_TRUE,
-			.fullDrawIndexUint32 = VK_TRUE,
-			.imageCubeArray = VK_TRUE,
-			.independentBlend = VK_TRUE,
-			.geometryShader = VK_FALSE,
-			.tessellationShader = VK_FALSE,
-			.sampleRateShading = VK_FALSE,
-			.dualSrcBlend = VK_FALSE,
-			.logicOp = VK_FALSE,
-			.multiDrawIndirect = VK_FALSE,
-			.drawIndirectFirstInstance = VK_FALSE,
-			.depthClamp = VK_FALSE,
-			.depthBiasClamp = VK_FALSE,
-			.fillModeNonSolid = qvk.supports_debug_lines,
-			.depthBounds = VK_FALSE,
-			.wideLines = qvk.supports_debug_lines,
-			.largePoints = VK_FALSE,
-			.alphaToOne = VK_FALSE,
-			.multiViewport = VK_FALSE,
-			.samplerAnisotropy = VK_TRUE,
-			.textureCompressionETC2 = VK_FALSE,
-			.textureCompressionASTC_LDR = VK_FALSE,
-			.textureCompressionBC = VK_FALSE,
-			.occlusionQueryPrecise = VK_FALSE,
-			.pipelineStatisticsQuery = VK_TRUE,
-			.vertexPipelineStoresAndAtomics = VK_FALSE,
-			.fragmentStoresAndAtomics = VK_FALSE,
-			.shaderTessellationAndGeometryPointSize = VK_FALSE,
-			.shaderImageGatherExtended = VK_FALSE,
-			.shaderStorageImageExtendedFormats = VK_TRUE,
-			.shaderStorageImageMultisample = VK_FALSE,
-			.shaderStorageImageReadWithoutFormat = VK_FALSE,
-			.shaderStorageImageWriteWithoutFormat = VK_FALSE,
-			.shaderUniformBufferArrayDynamicIndexing = VK_TRUE,
-			.shaderSampledImageArrayDynamicIndexing = VK_TRUE,
-			.shaderStorageBufferArrayDynamicIndexing = VK_TRUE,
-			.shaderStorageImageArrayDynamicIndexing = VK_TRUE,
-			.shaderClipDistance = VK_FALSE,
-			.shaderCullDistance = VK_FALSE,
-			.shaderFloat64 = VK_FALSE,
-			.shaderInt64 = VK_FALSE,
-			.shaderInt16 = qvk.supports_fp16,
-			.shaderResourceResidency = VK_FALSE,
-			.shaderResourceMinLod = VK_FALSE,
-			.sparseBinding = VK_FALSE,
-			.sparseResidencyBuffer = VK_FALSE,
-			.sparseResidencyImage2D = VK_FALSE,
-			.sparseResidencyImage3D = VK_FALSE,
-			.sparseResidency2Samples = VK_FALSE,
-			.sparseResidency4Samples = VK_FALSE,
-			.sparseResidency8Samples = VK_FALSE,
-			.sparseResidency16Samples = VK_FALSE,
-			.sparseResidencyAliased = VK_FALSE,
-			.variableMultisampleRate = VK_FALSE,
-			.inheritedQueries = VK_FALSE,
-		}
-	};
-	VkDeviceCreateInfo dev_create_info = {
-		.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-		.pNext                   = &device_features,
-		.pQueueCreateInfos       = queue_create_info,
-		.queueCreateInfoCount    = num_create_queues
-	};
-
-	uint32_t max_extension_count = LENGTH(vk_requested_device_extensions_common);
-	max_extension_count += max(LENGTH(vk_requested_device_extensions_ray_pipeline), LENGTH(vk_requested_device_extensions_ray_query));
-	max_extension_count += NUM_OPTIONAL_DEVICE_EXTENSIONS;
-
-	const char** device_extensions = alloca(sizeof(char*) * max_extension_count);
-	uint32_t device_extension_count = 0;
-
-	append_string_list(device_extensions, &device_extension_count, max_extension_count, 
-		vk_requested_device_extensions_common, LENGTH(vk_requested_device_extensions_common));
-
-	if (qvk.use_ray_query)
-	{
-		append_string_list(device_extensions, &device_extension_count, max_extension_count,
-			vk_requested_device_extensions_ray_query, LENGTH(vk_requested_device_extensions_ray_query));
-
-		device_features_vk12.pNext = &physical_device_ray_query_features;
-	}
-	else
-	{
-		append_string_list(device_extensions, &device_extension_count, max_extension_count,
-			vk_requested_device_extensions_ray_pipeline, LENGTH(vk_requested_device_extensions_ray_pipeline));
-
-		device_features_vk12.pNext = &physical_device_rt_pipeline_features;
-	}
-	
-	// Add detected optional device extensions
-	for (int i = 0; i < NUM_OPTIONAL_DEVICE_EXTENSIONS; i++) {
-		if (available_optional_device_extensions[i])
-			append_string_list(device_extensions, &device_extension_count, max_extension_count,
-							   optional_device_extension_name + i, 1);
-	}
-
-	dev_create_info.enabledExtensionCount = device_extension_count;
-	dev_create_info.ppEnabledExtensionNames = device_extensions;
-
-	VkPhysicalDeviceLineRasterizationFeaturesKHR line_rast_feat = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR,
-		.smoothLines = VK_TRUE,
-	};
-	if (qvk.supports_smooth_lines) {
-		line_rast_feat.pNext = device_features.pNext;
-		device_features.pNext = &line_rast_feat;
-	}
-
-#ifdef CONFIG_VKPT_NRD
-	VkPhysicalDeviceSynchronization2FeaturesKHR sync2_feat = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR,
-		.synchronization2 = VK_TRUE,
-	};
-	qvk.supports_nrd_device_extensions = available_optional_device_extensions[OPT_EXT_VK_KHR_SYNCHRONIZATION_2]
-		&& sync2_features.synchronization2 && nrd_shader_features
-		&& available_optional_device_extensions[OPT_EXT_VK_KHR_PUSH_DESCRIPTOR];
-	if (qvk.supports_nrd_device_extensions) {
-        // NRI's descriptors and NRD's formatless UAV shaders require these
-        // features on an adopted Vulkan 1.2 device; support alone is insufficient.
-        device_features_vk12.descriptorBindingPartiallyBound = VK_TRUE;
-        device_features.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
-        device_features.features.shaderStorageImageReadWithoutFormat = VK_TRUE;
-		sync2_feat.synchronization2 = VK_TRUE;
-		sync2_feat.pNext = device_features.pNext;
-		device_features.pNext = &sync2_feat;
-	}
-#endif
-
-	/* Extension name pointers come from the Vulkan headers, so keeping the list
-	 * around after this stack frame is safe. NRI needs it to adopt the device. */
-	static const char *enabled_device_extensions[64];
-	uint32_t num_enabled_device_extensions = min(device_extension_count, LENGTH(enabled_device_extensions));
-	memcpy(enabled_device_extensions, device_extensions, sizeof(const char *) * num_enabled_device_extensions);
-	qvk.enabled_device_extensions = enabled_device_extensions;
-	qvk.num_enabled_device_extensions = num_enabled_device_extensions;
-
-	/* create device and queue */
-	result = vkCreateDevice(qvk.physical_device, &dev_create_info, NULL, &qvk.device);
-	if (result != VK_SUCCESS)
-	{
-		Com_Error(ERR_FATAL, "Failed to create a Vulkan device.\nError code: %s", qvk_result_to_string(result));
-		return false;
-	}
-
-	vkGetDeviceQueue(qvk.device, qvk.queue_idx_graphics, 0, &qvk.queue_graphics);
-	vkGetDeviceQueue(qvk.device, qvk.queue_idx_transfer, 0, &qvk.queue_transfer);
-
-#define VK_EXTENSION_DO(a) \
-	q##a = (PFN_##a) vkGetDeviceProcAddr(qvk.device, #a); \
-	if(!q##a) { Com_EPrintf("warning: could not load function %s\n", #a); }
-
-	LIST_EXTENSIONS_ACCEL_STRUCT
-
-	if (!qvk.use_ray_query)
-	{
-		LIST_EXTENSIONS_RAY_PIPELINE
-	}
-
-	if(available_optional_device_extensions[OPT_EXT_VK_EXT_DEBUG_MARKER])
-	{
-		LIST_EXTENSIONS_DEBUG
-	}
-
-#undef VK_EXTENSION_DO
-
-	Com_Printf("-----------------------\n");
-
-	qvk.supports_colorspace = available_optional_instance_extensions[OPT_EXT_VK_EXT_SWAPCHAIN_COLOR_SPACE];
-
+	qvk.queue_graphics = vkpt_ri_graphics_queue();
+	qvk.queue_transfer = vkpt_ri_transfer_queue();
+	qvk.timestampPeriod = ri_query_pool_timestamp_period_ns(vkpt_ri_device());
 	return true;
 }
 
-static VkShaderModule
-create_shader_module_from_file(const char *name, const char *enum_name, bool is_rt_shader)
-{
-	const char* suffix = "";
-	if (is_rt_shader)
-	{
-		if (qvk.use_ray_query)
-			suffix = ".query";
-		else
-			suffix = ".pipeline";
-	}
-
-	char path[1024];
-	snprintf(path, sizeof path, "shader_vkpt/%s%s.spv", name ? name : (enum_name + 8), suffix);
-	if(!name) {
-		int len = 0;
-		for(len = 0; path[len]; len++)
-			path[len] = tolower(path[len]);
-		while(--len >= 0) {
-			if(path[len] == '_') {
-				path[len] = '.';
-				break;
-			}
-		}
-	}
-
-	char *data;
-	size_t size;
-
-	size = FS_LoadFile(path, (void**)&data);
-	if(!data) {
-		Com_EPrintf("Couldn't find shader module %s!\n", path);
-		return VK_NULL_HANDLE;
-	}
-
-	VkShaderModule module;
-
-	VkShaderModuleCreateInfo create_info = {
-		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-		.codeSize = size,
-		.pCode = (uint32_t *) data,
-	};
-
-	_VK(vkCreateShaderModule(qvk.device, &create_info, NULL, &module));
-
-	Z_Free(data);
-
-	return module;
-}
-
-VkResult
-vkpt_load_shader_modules()
-{
-	VkResult ret = VK_SUCCESS;
-#define SHADER_MODULE_DO(a) do { \
-	qvk.shader_modules[a] = create_shader_module_from_file(shader_module_file_names[a], #a, IS_RT_SHADER); \
-	ret = (ret == VK_SUCCESS && qvk.shader_modules[a]) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED; \
-	if(qvk.shader_modules[a]) { \
-		ATTACH_LABEL_VARIABLE_NAME((uint64_t)qvk.shader_modules[a], SHADER_MODULE, #a); \
-	}\
-	} while(0);
-
-#define IS_RT_SHADER false
-	LIST_SHADER_MODULES;
-#undef IS_RT_SHADER
-#define IS_RT_SHADER true
-	LIST_RT_RGEN_SHADER_MODULES
-	if(!qvk.use_ray_query)
-	{
-		LIST_RT_PIPELINE_SHADER_MODULES
-	}
-#undef IS_RT_SHADER
-
-#undef SHADER_MODULE_DO
-	return ret;
-}
-
-VkResult
-vkpt_destroy_shader_modules()
-{
-	for (int i = 0; i < NUM_QVK_SHADER_MODULES; i++)
-	{
-		vkDestroyShaderModule(qvk.device, qvk.shader_modules[i], NULL);
-		qvk.shader_modules[i] = VK_NULL_HANDLE;
-	}
-
-	return VK_SUCCESS;
-}
-
-VkResult
+enum RIResult_e
 destroy_swapchain(void)
 {
-	for(int i = 0; i < qvk.num_swap_chain_images; i++) {
-		vkDestroyImageView  (qvk.device, qvk.swap_chain_image_views[i], NULL);
-		qvk.swap_chain_image_views[i] = VK_NULL_HANDLE;
-	}
-	free(qvk.swap_chain_image_views);
-	qvk.swap_chain_image_views = NULL;
+	vkpt_ri_destroy_swapchain();
+	qvk.swapchain = NULL;
+	qvk.frame_active = false;
 
-	free(qvk.swap_chain_images);
-	qvk.swap_chain_images = NULL;
-
-	qvk.num_swap_chain_images = 0;
-
-	vkDestroySwapchainKHR(qvk.device, qvk.swap_chain, NULL);
-	qvk.swap_chain = VK_NULL_HANDLE;
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 int
-destroy_vulkan(void)
+destroy_device(void)
 {
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	destroy_swapchain();
-	vkDestroySurfaceKHR(qvk.instance, qvk.surface,    NULL);
 
-	for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
-	{
-		for (int gpu = 0; gpu < qvk.device_count; gpu++)
-		{
-			semaphore_group_t* group = &qvk.semaphores[frame][gpu];
-
-			vkDestroySemaphore(qvk.device, group->image_available, NULL);
-			vkDestroySemaphore(qvk.device, group->render_finished, NULL);
-			vkDestroySemaphore(qvk.device, group->transfer_finished, NULL);
-			vkDestroySemaphore(qvk.device, group->trace_finished, NULL);
-		}
-	}
-
-	for(int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-		vkDestroyFence(qvk.device, qvk.fences_frame_sync[i], NULL);
-	}
+	ri_timeline_dispose(&qvk.timeline_transfer, vkpt_ri_device());
+	ri_timeline_dispose(&qvk.timeline_trace, vkpt_ri_device());
+	ri_timeline_dispose(&qvk.timeline_frame, vkpt_ri_device());
 
 	vkpt_free_command_buffers(&qvk.cmd_buffers_graphics);
 	vkpt_free_command_buffers(&qvk.cmd_buffers_transfer);
 
-	vkDestroyCommandPool(qvk.device, qvk.cmd_buffers_graphics.command_pool, NULL);
-	vkDestroyCommandPool(qvk.device, qvk.cmd_buffers_transfer.command_pool, NULL);
-
-	vkDestroyDevice(qvk.device,   NULL);
-	_VK(qvkDestroyDebugUtilsMessengerEXT(qvk.instance, qvk.dbg_messenger, NULL));
-	vkDestroyInstance(qvk.instance, NULL);
-
-	free(qvk.extensions);
-	qvk.extensions = NULL;
-	qvk.num_extensions = 0;
-
-	free(qvk.layers);
-	qvk.layers = NULL;
-	qvk.num_layers = 0;
-
-	// Clear the extension function pointers to make sure they don't refer non-requested extensions after vid_restart
-#define VK_EXTENSION_DO(a) q##a = NULL;
-	LIST_EXTENSIONS_ACCEL_STRUCT
-	LIST_EXTENSIONS_RAY_PIPELINE
-	LIST_EXTENSIONS_DEBUG
-	LIST_EXTENSIONS_INSTANCE
-#undef VK_EXTENSION_DO
+	/* the surface, the device and the renderer */
+	vkpt_ri_destroy();
 
 	return 0;
 }
@@ -2040,14 +852,11 @@ static void process_bsp_entity(const entity_t* entity, int* instance_count)
 	
 	instance_model_lights(model->num_light_polys, model->light_polys, transform);
 
-	if (model->geometry.accel)
-	{
-		vkpt_pt_instance_model_blas(&model->geometry, mi->transform, VERTEX_BUFFER_WORLD, current_instance_idx, (model_alpha < 1.f) ? AS_FLAG_TRANSPARENT : 0);
-	}
+	vkpt_pt_instance_model_blas(&model->geometry, mi->transform, VERTEX_BUFFER_WORLD, current_instance_idx, (model_alpha < 1.f) ? AS_FLAG_TRANSPARENT : 0);
 
 	if (!model->transparent)
 	{
-		vkpt_shadow_map_add_instance(transform, qvk.buf_world.buffer, vkpt_refdef.bsp_mesh_world.vertex_data_offset
+		vkpt_shadow_map_add_instance(transform, &qvk.buf_world, vkpt_refdef.bsp_mesh_world.vertex_data_offset
 			+ mi->render_prim_offset * sizeof(prim_positions_t), mi->prim_count);
 	}
 
@@ -2121,7 +930,7 @@ static void process_regular_entity(
 		else
 			geom = &vbo->geom_opaque;
 		
-		if (geom->accel)
+		if (!vkpt_accel_is_empty(&geom->blas))
 		{
 			// ugly typecast
 			mat4 transform_;
@@ -2202,7 +1011,7 @@ static void process_regular_entity(
 
 			if (!MAT_IsTransparent(mat_shell.material_id))
 			{
-				vkpt_shadow_map_add_instance(transform, vbo->buffer.buffer, vbo->vertex_data_offset
+				vkpt_shadow_map_add_instance(transform, &vbo->buffer, vbo->vertex_data_offset
 					+ mi->render_prim_offset * sizeof(prim_positions_t), mi->prim_count);
 			}
 		}
@@ -2446,92 +1255,6 @@ prepare_entities(EntityUploadInfo* upload_info)
 	memcpy(model_instances_prev, instance_buffer->model_instances, sizeof(ModelInstance) * model_entity_id_count[entity_frame_num]);
 }
 
-#ifdef VKPT_IMAGE_DUMPS
-static void 
-copy_to_dump_texture(VkCommandBuffer cmd_buf, int src_image_index)
-{
-	VkImage src_image = qvk.images[src_image_index];
-	VkImage dst_image = qvk.dump_image;
-
-	VkImageCopy image_copy_region = {
-		.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.srcSubresource.mipLevel = 0,
-		.srcSubresource.baseArrayLayer = 0,
-		.srcSubresource.layerCount = 1,
-
-		.srcOffset.x = 0,
-		.srcOffset.y = 0,
-		.srcOffset.z = 0,
-
-		.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.dstSubresource.mipLevel = 0,
-		.dstSubresource.baseArrayLayer = 0,
-		.dstSubresource.layerCount = 1,
-
-		.dstOffset.x = 0,
-		.dstOffset.y = 0,
-		.dstOffset.z = 0,
-
-		.extent.width = IMG_WIDTH,
-		.extent.height = IMG_HEIGHT,
-		.extent.depth = 1
-	};
-
-	VkImageSubresourceRange subresource_range = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel = 0,
-		.levelCount = 1,
-		.baseArrayLayer = 0,
-		.layerCount = 1
-	};
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = src_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-	);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = dst_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-	);
-
-	vkCmdCopyImage(cmd_buf,
-		src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		1, &image_copy_region);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = src_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL
-	);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = dst_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL
-	);
-}
-#endif
-
-VkDescriptorSet qvk_get_current_desc_set_textures()
-{
-	return (qvk.frame_counter & 1) ? qvk.desc_set_textures_odd : qvk.desc_set_textures_even;
-}
 
 static void
 process_render_feedback(ref_feedback_t *feedback, mleaf_t* viewleaf, bool* sun_visible, float* adapted_luminance)
@@ -2586,156 +1309,28 @@ process_render_feedback(ref_feedback_t *feedback, mleaf_t* viewleaf, bool* sun_v
 
 typedef struct reference_mode_s 
 {
-	bool enable_accumulation;
+	/* flt_enable: demodulated lighting, TAA and MetalFX. The lighting itself
+	 * comes filtered from the radiance cascades either way. */
 	bool enable_denoiser;
-	int denoiser_backend;
-	float num_bounce_rays;
-	float temporal_blend_factor;
 	int reflect_refract;
 } reference_mode_t;
 
-enum {
-	DENOISER_DISABLED,
-	DENOISER_NRD
-};
-
-static int previous_denoiser_backend = DENOISER_DISABLED;
-/* NRD's temporal inputs include the first-bounce hit distance only for the
- * full-resolution lighting modes.  Keep the effective mode here so changes
- * between modes with and without that input cannot reuse incompatible history. */
-static float previous_num_bounce_rays = -1.f;
-#ifdef CONFIG_VKPT_NRD
-/* The NRD instance is created with a fixed set of denoisers, so switching the
- * specular denoiser has to recreate it between frames. */
-static bool nrd_denoisers_changed = false;
-#endif
-
+/* A temporal upscaler (flt_upscaler) resolves this frame. It needs
+ * the demodulated pipeline and a pinhole camera; its context is prepared
+ * for exactly this frame's render and display extents. */
 static bool
-fsr3_frame_active(const reference_mode_t* ref_mode)
+upscaler_frame_active(const reference_mode_t* ref_mode)
 {
-	return !fsr3_failed && ref_mode->enable_denoiser && !ref_mode->enable_accumulation &&
-		vkpt_fsr3_is_enabled() && qvk.device_count == 1 && !qvk.frame_menu_mode &&
-		cvar_pt_projection->integer == PROJECTION_RECTILINEAR &&
-		qvk.extent_render.width < qvk.extent_unscaled.width &&
-		qvk.extent_render.height < qvk.extent_unscaled.height;
-}
-
-static int
-evaluate_denoiser_backend(bool enable_denoiser)
-{
-	#ifdef CONFIG_VKPT_NRD
-	if (enable_denoiser && qvk.device_count == 1 &&
-		cvar_pt_projection->integer == PROJECTION_RECTILINEAR && vkpt_nrd_available())
-		return DENOISER_NRD;
-	#endif
-	return DENOISER_DISABLED;
-}
-
-static int
-get_accumulation_rendering_framenum(void)
-{
-	return max(128, cvar_pt_accumulation_rendering_framenum->integer);
-}
-
-static bool is_accumulation_rendering_active(void)
-{
-	return cl_paused->integer == 2 && sv_paused->integer && cvar_pt_accumulation_rendering->integer > 0;
-}
-
-static void draw_shadowed_string(int x, int y, int flags, size_t maxlen, const char* s)
-{
-	R_SetColor(0xff000000u);
-	SCR_DrawStringEx(x + 1, y + 1, flags, maxlen, s, SCR_GetFont());
-	R_SetColor(~0u);
-	SCR_DrawStringEx(x, y, flags, maxlen, s, SCR_GetFont());
+	return ref_mode->enable_denoiser &&
+		vkpt_upscaler_is_enabled() && !qvk.frame_menu_mode &&
+		cvar_pt_projection->integer == PROJECTION_RECTILINEAR;
 }
 
 static void
 evaluate_reference_mode(reference_mode_t* ref_mode)
 {
-	if (is_accumulation_rendering_active())
-	{
-		num_accumulated_frames++;
-
-		const int num_warmup_frames = 5;
-		const int num_frames_to_accumulate = get_accumulation_rendering_framenum();
-
-		ref_mode->enable_accumulation = true;
-		ref_mode->enable_denoiser = false;
-		ref_mode->num_bounce_rays = 2;
-		ref_mode->temporal_blend_factor = 1.f / min(max(1, num_accumulated_frames - num_warmup_frames), num_frames_to_accumulate);
-		ref_mode->reflect_refract = max(4, cvar_pt_reflect_refract->integer);
-
-		switch (cvar_pt_accumulation_rendering->integer)
-		{
-		case 1: {
-			char text[MAX_QPATH];
-			float percentage = powf(max(0.f, (num_accumulated_frames - num_warmup_frames) / (float)num_frames_to_accumulate), 0.5f);
-			Q_snprintf(text, sizeof(text), "Photo mode: accumulating samples... %d%%", (int)(min(1.f, percentage) * 100.f));
-
-			int frames_after_accumulation_finished = num_accumulated_frames - num_warmup_frames - num_frames_to_accumulate;
-			float hud_alpha = max(0.f, min(1.f, (50 - frames_after_accumulation_finished) * 0.02f)); // fade out for 50 frames after accumulation finishes
-
-			int x = r_config.width / 4;
-			int y = 30;
-			R_SetScale(0.5f);
-			R_SetAlphaScale(hud_alpha);
-			draw_shadowed_string(x, y, UI_CENTER, MAX_QPATH, text);
-
-			if (cvar_pt_dof->integer)
-			{
-				x = 5;
-				y = r_config.height / 2 - 55;
-				Q_snprintf(text, sizeof(text), "Focal Distance: %.1f", cvar_pt_focus->value);
-				draw_shadowed_string(x, y, UI_LEFT, MAX_QPATH, text);
-
-				y += 10;
-				Q_snprintf(text, sizeof(text), "Aperture: %.2f", cvar_pt_aperture->value);
-				draw_shadowed_string(x, y, UI_LEFT, MAX_QPATH, text);
-
-				y += 10;
-				draw_shadowed_string(x, y, UI_LEFT, MAX_QPATH, "Use Mouse Wheel, Shift, Ctrl to adjust");
-			}
-
-			R_SetAlphaScale(1.f);
-
-			SCR_SetHudAlpha(hud_alpha);
-			break;
-		}
-		case 2:
-			SCR_SetHudAlpha(0.f);
-			break;
-		}
-	}
-	else
-	{
-		num_accumulated_frames = 0;
-
-		ref_mode->enable_accumulation = false;
-		ref_mode->enable_denoiser = !!cvar_flt_enable->integer;
-		if (cvar_pt_num_bounce_rays->value == 0.5f)
-			ref_mode->num_bounce_rays = 0.5f;
-		else
-			ref_mode->num_bounce_rays = max(0, min(2, round(cvar_pt_num_bounce_rays->value)));
-		ref_mode->temporal_blend_factor = 0.f;
-		ref_mode->reflect_refract = max(0, cvar_pt_reflect_refract->integer);
-	}
-
-	ref_mode->reflect_refract = min(10, ref_mode->reflect_refract);
-	ref_mode->denoiser_backend = evaluate_denoiser_backend(ref_mode->enable_denoiser);
-	if (ref_mode->denoiser_backend != previous_denoiser_backend)
-	{
-		/* NRD and the unfiltered path do not share temporal history. */
-		temporal_frame_valid = false;
-		previous_denoiser_backend = ref_mode->denoiser_backend;
-	}
-	if (ref_mode->num_bounce_rays != previous_num_bounce_rays)
-	{
-		/* The lighting signal and NRD's availability of indirect hit distance
-		 * change with this mode. */
-		temporal_frame_valid = false;
-		previous_num_bounce_rays = ref_mode->num_bounce_rays;
-	}
+	ref_mode->enable_denoiser = !!cvar_flt_enable->integer;
+	ref_mode->reflect_refract = min(10, max(0, cvar_pt_reflect_refract->integer));
 }
 
 static void
@@ -2747,15 +1342,15 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
 	if (!ref_mode->enable_denoiser)
 		return;
 
-	bool fsr3_enabled = fsr3_frame_active(ref_mode);
+	bool upscaler_active = upscaler_frame_active(ref_mode);
 	int flt_taa = cvar_flt_taa->integer;
 
-	/* FSR3 owns temporal upscaling.  It is only valid for a single-GPU,
-	 * denoised, sub-display render and must not be combined with TAAU. */
-	if (fsr3_enabled)
+	/* The upscaler owns anti-aliasing and the upscale, and must not be
+	 * combined with TAA or TAAU. */
+	if (upscaler_active)
 	{
-		/* FSR3 consumes the interleaved render-resolution color and owns the
-		 * upscale. TAA_OUTPUT is its presentation-resolution destination. */
+		/* It consumes the interleaved render-resolution color. TAA_OUTPUT is
+		 * its presentation-resolution destination. */
 		qvk.effective_aa_mode = AA_MODE_OFF;
 		qvk.extent_taa_output = qvk.extent_unscaled;
 		return;
@@ -2764,7 +1359,7 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
 	{
 		qvk.effective_aa_mode = AA_MODE_TAA;
 	}
-	else if (flt_taa == AA_MODE_UPSCALE) // TAAU or TAA+FSR
+	else if (flt_taa == AA_MODE_UPSCALE) // TAAU
 	{
 		if (qvk.extent_render.width > qvk.extent_unscaled.width || qvk.extent_render.height > qvk.extent_unscaled.height)
 		{
@@ -2772,7 +1367,7 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
 		}
 		else
 		{
-			/* TAAU produces the display-resolution image itself; FSR3 frames
+			/* TAAU produces the display-resolution image itself; upscaler frames
 			 * returned above, so nothing else upscales after this pass. */
 			qvk.effective_aa_mode = AA_MODE_UPSCALE;
 			qvk.extent_taa_output = qvk.extent_unscaled;
@@ -2953,29 +1548,19 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	UBO_CVAR_LIST
 #undef UBO_CVAR_DO
 
-	bool fsr3_enabled = fsr3_frame_active(ref_mode);
+	bool upscaler_active = upscaler_frame_active(ref_mode);
 
 	if (!ref_mode->enable_denoiser)
 	{
-		// disable fake specular because it is not supported without denoiser, and the result
-		// looks too dark with it missing
-		ubo->pt_fake_roughness_threshold = 1.f;
-
-		// swap the checkerboard fields every frame in reference or noisy mode to accumulate 
-		// both reflection and refraction in every pixel
-		ubo->pt_swap_checkerboard = (qvk.frame_counter & 1);
-
-		if (ref_mode->enable_accumulation)
-		{
-			ubo->pt_texture_lod_bias = -log2f(sqrtf(get_accumulation_rendering_framenum()));
-
-			// disable the other stabilization hacks
-			ubo->pt_specular_anti_flicker = 0.f;
-			ubo->pt_sun_bounce_range = 10000.f;
-			ubo->pt_ndf_trim = 1.f;
-		}
+		// the cascades' screen histories follow a checkerboard field from frame to frame
+		ubo->pt_swap_checkerboard = 0;
 	}
-	else if(fsr3_enabled || (qvk.effective_aa_mode == AA_MODE_UPSCALE))
+	else if(upscaler_active)
+	{
+		// vendor guidance: log2(render / display) - 1
+		ubo->pt_texture_lod_bias = cvar_pt_texture_lod_bias->value + vkpt_upscaler_mip_bias();
+	}
+	else if(qvk.effective_aa_mode == AA_MODE_UPSCALE)
 	{
 		// adjust texture LOD bias to the resolution scale, i.e. use negative bias if scale is < 100
 		float resolution_scale = (drs_effective_scale != 0) ? (float)drs_effective_scale : (float)scr_viewsize->integer;
@@ -2992,7 +1577,7 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 		switch (cvar_pt_dof->integer)
 		{
 		case 0: enable_dof = false; break;
-		case 1: enable_dof = ref_mode->enable_accumulation; break;
+		case 1: enable_dof = cl_paused->integer == 2 && sv_paused->integer; break; /* photo mode (paused) only */
 		case 2: enable_dof = !ref_mode->enable_denoiser; break;
 		default: enable_dof = true; break;
 		}
@@ -3013,28 +1598,15 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	// number of polygon vertices must be an integer
 	ubo->pt_aperture_type = roundf(ubo->pt_aperture_type);
 
-	ubo->temporal_blend_factor = ref_mode->temporal_blend_factor;
 	ubo->flt_enable = ref_mode->enable_denoiser;
 	ubo->flt_taa = qvk.effective_aa_mode;
-	ubo->pt_num_bounce_rays = ref_mode->num_bounce_rays;
-    ubo->nrd_active = ref_mode->denoiser_backend == DENOISER_NRD;
-    ubo->nrd_history_valid = vkpt_nrd_history_valid() && temporal_frame_valid && ubo->prev_width == ubo->width && ubo->prev_height == ubo->height;
 	ubo->pt_reflect_refract = ref_mode->reflect_refract;
-
-	if (ref_mode->num_bounce_rays < 1.f)
-		ubo->pt_specular_mis = 0; // disable MIS if there are no specular rays
-
-	ubo->pt_min_log_sky_luminance = exp2f(ubo->pt_min_log_sky_luminance);
-	ubo->pt_max_log_sky_luminance = exp2f(ubo->pt_max_log_sky_luminance);
 
 	memcpy(ubo->cam_pos, fd->vieworg, sizeof(float) * 3);
 	ubo->cluster_debug_index = cluster_debug_index;
 
 	if (!temporal_frame_valid)
 	{
-		ubo->flt_temporal_lf = 0;
-		ubo->flt_temporal_hf = 0;
-		ubo->flt_temporal_spec = 0;
 		ubo->flt_taa = 0;
 	}
 
@@ -3050,18 +1622,17 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 		ubo->sub_pixel_jitter[1] = 0.f;
 	}
 
-	ubo->fsr3_enabled = fsr3_enabled ? 1 : 0;
+	ubo->upscaler_enabled = upscaler_active ? 1 : 0;
 
-	if (fsr3_enabled)
+	if (upscaler_active)
 	{
+		/* The jitter is the sample's offset from the pixel centre, which is
+		 * what the primary rays add: (pixel + 0.5 + sub_pixel_jitter). */
 		float jitter_x = 0.f, jitter_y = 0.f;
-		if (vkpt_fsr3_get_jitter(&jitter_x, &jitter_y))
+		if (vkpt_upscaler_get_jitter(&jitter_x, &jitter_y))
 		{
-			/* FSR3 un-jitters a sample as (pixel + 0.5 - jitterOffset), while the
-			 * primary rays are traced at (pixel + 0.5 + sub_pixel_jitter).  Negate
-			 * here so the two agree; fsr.c still reports the raw SDK offset. */
-			ubo->sub_pixel_jitter[0] = -jitter_x;
-			ubo->sub_pixel_jitter[1] = -jitter_y;
+			ubo->sub_pixel_jitter[0] = jitter_x;
+			ubo->sub_pixel_jitter[1] = jitter_y;
 		}
 	}
 
@@ -3094,24 +1665,12 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 void
 R_RenderFrame_RTX(refdef_t *fd)
 {
-	if (!qvk.swap_chain)
+	if (!qvk.frame_active)
 		return;
 
 	vkpt_refdef.fd = fd;
-	bool render_world = (fd->rdflags & RDF_NOWORLDMODEL) == 0;
 
-#ifdef CONFIG_VKPT_NRD
-	if (nrd_denoisers_changed)
-	{
-		/* Rebuild the instance before the UBO is filled, so that the shaders and
-		 * NRD agree on the specular encoding within this frame.  The old
-		 * instance owns history resources that may still be in flight. */
-		nrd_denoisers_changed = false;
-		vkDeviceWaitIdle(qvk.device);
-		vkpt_nrd_recreate();
-		temporal_frame_valid = false;
-	}
-#endif
+	bool render_world = (fd->rdflags & RDF_NOWORLDMODEL) == 0;
 
 	static float previous_time = -1.f;
 	float frame_time = min(1.f, max(0.f, fd->time - previous_time));
@@ -3168,7 +1727,7 @@ R_RenderFrame_RTX(refdef_t *fd)
 
 	qvk.frame_menu_mode = cl_paused->integer == 1 && uis.menuDepth > 0 && render_world;
 
-	/* fsr3_frame_active() reads qvk.frame_menu_mode, so it must be up to date
+	/* upscaler_frame_active() reads qvk.frame_menu_mode, so it must be up to date
 	 * before the AA mode is evaluated. */
 	reference_mode_t ref_mode;
 	evaluate_reference_mode(&ref_mode);
@@ -3230,7 +1789,7 @@ R_RenderFrame_RTX(refdef_t *fd)
 		vkpt_refdef.bsp_mesh_world.world_aabb.maxs,
 		shadowmap_view_proj,
 		&shadowmap_depth_scale,
-		ref_mode.enable_accumulation && num_accumulated_frames > 1);
+		false);
 
 	vkpt_god_rays_prepare_ubo(
 		ubo,
@@ -3245,46 +1804,22 @@ R_RenderFrame_RTX(refdef_t *fd)
 
 	bool god_rays_enabled = vkpt_god_rays_enabled(&sun_light) && render_world;
 
-	VkSemaphore transfer_semaphores[VKPT_MAX_GPUS];
-	VkSemaphore trace_semaphores[VKPT_MAX_GPUS];
-	VkSemaphore prev_trace_semaphores[VKPT_MAX_GPUS];
-	VkPipelineStageFlags wait_stages[VKPT_MAX_GPUS];
-	uint32_t device_indices[VKPT_MAX_GPUS];
-	uint32_t all_device_mask = (1 << qvk.device_count) - 1;
-	bool* prev_trace_signaled = &qvk.semaphores[(qvk.current_frame_index - 1) % MAX_FRAMES_IN_FLIGHT][0].trace_signaled;
-	bool* curr_trace_signaled = &qvk.semaphores[qvk.current_frame_index][0].trace_signaled;
-
 	{
 		// Transfer the light buffer from staging into device memory.
 		// Previous frame's tracing still uses device memory, so only do the copy after that is finished.
 
-		VkCommandBuffer transfer_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_transfer);
+		struct RICmd *transfer_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_transfer);
 
 		vkpt_light_buffer_upload_staging(transfer_cmd_buf);
 		vkpt_iqm_matrix_buffer_upload_staging(transfer_cmd_buf);
 
-		for (int gpu = 0; gpu < qvk.device_count; gpu++)
-		{
-			device_indices[gpu] = gpu;
-			transfer_semaphores[gpu] = qvk.semaphores[qvk.current_frame_index][gpu].transfer_finished;
-			trace_semaphores[gpu] = qvk.semaphores[qvk.current_frame_index][gpu].trace_finished;
-			prev_trace_semaphores[gpu] = qvk.semaphores[(qvk.current_frame_index - 1) % MAX_FRAMES_IN_FLIGHT][gpu].trace_finished;
-			wait_stages[gpu] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-		}
-
-		vkpt_submit_command_buffer(
-			transfer_cmd_buf, 
-			qvk.queue_transfer, 
-			all_device_mask, 
-			(*prev_trace_signaled) ? qvk.device_count : 0, prev_trace_semaphores, wait_stages, device_indices, 
-			qvk.device_count, transfer_semaphores, device_indices, 
-			VK_NULL_HANDLE);
-
-		*prev_trace_signaled = false;
+		const struct RITimelineOp wait = { &qvk.timeline_trace, ri_timeline_pending(&qvk.timeline_trace) };
+		const struct RITimelineOp signal = { &qvk.timeline_transfer, ri_timeline_next(&qvk.timeline_transfer) };
+		vkpt_submit_command_buffer(transfer_cmd_buf, qvk.queue_transfer, 1, &wait, 1, &signal);
 	}
 
 	{
-		VkCommandBuffer trace_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		struct RICmd *trace_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
 		update_transparency(trace_cmd_buf, *ubo->V, fd->particles, fd->num_particles, fd->entities, fd->num_entities);
 
@@ -3294,7 +1829,7 @@ R_RenderFrame_RTX(refdef_t *fd)
 
 		// put a profiler query without a marker for the frame begin/end - because markers do not 
 		// work well across different command lists
-		_VK(vkpt_profiler_query(trace_cmd_buf, PROFILER_FRAME_TIME, PROFILER_START));
+		RI_CHECK(vkpt_profiler_query(trace_cmd_buf, PROFILER_FRAME_TIME, PROFILER_START));
 
 		BEGIN_PERF_MARKER(trace_cmd_buf, PROFILER_UPDATE_ENVIRONMENT);
 		if (render_world)
@@ -3310,7 +1845,6 @@ R_RenderFrame_RTX(refdef_t *fd)
 		BEGIN_PERF_MARKER(trace_cmd_buf, PROFILER_BVH_UPDATE);
 		vkpt_pt_create_all_dynamic(trace_cmd_buf, qvk.current_frame_index, &upload_info);
 		vkpt_pt_create_toplevel(trace_cmd_buf, qvk.current_frame_index, &upload_info, upload_info.weapon_left_handed);
-		vkpt_pt_update_descripter_set_bindings(qvk.current_frame_index);
 		END_PERF_MARKER(trace_cmd_buf, PROFILER_BVH_UPDATE);
 
 		BEGIN_PERF_MARKER(trace_cmd_buf, PROFILER_SHADOW_MAP);
@@ -3329,38 +1863,22 @@ R_RenderFrame_RTX(refdef_t *fd)
 		vkpt_pt_trace_primary_rays(trace_cmd_buf);
 
 		// The host-side image of the uniform buffer is only ready after the `vkpt_pt_create_toplevel` call above
-		_VK(vkpt_uniform_buffer_upload_to_staging());
+		RI_CHECK(vkpt_uniform_buffer_upload_to_staging());
 
-		vkpt_submit_command_buffer(
-			trace_cmd_buf,
-			qvk.queue_graphics,
-			all_device_mask,
-			qvk.device_count, transfer_semaphores, wait_stages, device_indices,
-			0, 0, 0,
-			VK_NULL_HANDLE);
+		const struct RITimelineOp wait = { &qvk.timeline_transfer, ri_timeline_pending(&qvk.timeline_transfer) };
+		vkpt_submit_command_buffer(trace_cmd_buf, qvk.queue_graphics, 1, &wait, 0, NULL);
 	}
 
 	if (vkpt_debugdraw_have())
 	{
-		VkCommandBuffer lines_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		struct RICmd *lines_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-		if (qvkCmdBeginDebugUtilsLabelEXT != NULL)
-		{
-			const VkDebugUtilsLabelEXT label = {
-				.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
-				.pLabelName = "debug lines"
-			};
-			qvkCmdBeginDebugUtilsLabelEXT(lines_cmd_buf, &label);
-		}
 		vkpt_debugdraw_draw(lines_cmd_buf);
-		if (qvkCmdEndDebugUtilsLabelEXT != NULL)
-			qvkCmdEndDebugUtilsLabelEXT(lines_cmd_buf);
-
-		vkpt_submit_command_buffer_simple(lines_cmd_buf, qvk.queue_graphics, false);
+		vkpt_submit_command_buffer_simple(lines_cmd_buf, qvk.queue_graphics);
 	}
 
 	{
-		VkCommandBuffer trace_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		struct RICmd *trace_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
 		if (god_rays_enabled)
 		{
@@ -3400,104 +1918,25 @@ R_RenderFrame_RTX(refdef_t *fd)
 			END_PERF_MARKER(trace_cmd_buf, PROFILER_REFLECT_REFRACT_2);
 		}
 
-		vkpt_pt_trace_lighting(trace_cmd_buf, ref_mode.num_bounce_rays);
-		
-		vkpt_submit_command_buffer(
-			trace_cmd_buf,
-			qvk.queue_graphics,
-			all_device_mask,
-			0, 0, 0, 0,
-			qvk.device_count, trace_semaphores, device_indices,
-			VK_NULL_HANDLE);
+		vkpt_rc_record(trace_cmd_buf);
 
-		*curr_trace_signaled = true;
+		const struct RITimelineOp signal = { &qvk.timeline_trace, ri_timeline_next(&qvk.timeline_trace) };
+		vkpt_submit_command_buffer(trace_cmd_buf, qvk.queue_graphics, 0, NULL, 1, &signal);
 	}
 
-	bool nrd_failed_this_frame = false;
-	bool fsr3_failed_this_frame = false;
-	bool fsr3_enabled = fsr3_frame_active(&ref_mode);
+	bool upscaler_failed_this_frame = false;
+	bool upscaler_active = upscaler_frame_active(&ref_mode);
 
-	if (vkpt_refdef.uniform_buffer.flt_nrd_debug >= 0.5f)
 	{
-		/* Diagnostic: report the frame extents whenever any of them change. */
-		static VkExtent2D dbg_render, dbg_screen, dbg_unscaled, dbg_taa_out;
-		static int dbg_aa = -1, dbg_fsr3 = -1, dbg_scale = -1;
-		if (!extents_equal(dbg_render, qvk.extent_render) || !extents_equal(dbg_screen, qvk.extent_screen_images) ||
-			!extents_equal(dbg_unscaled, qvk.extent_unscaled) || !extents_equal(dbg_taa_out, qvk.extent_taa_output) ||
-			dbg_aa != qvk.effective_aa_mode || dbg_fsr3 != (int)fsr3_enabled || dbg_scale != drs_effective_scale)
-		{
-			dbg_render = qvk.extent_render; dbg_screen = qvk.extent_screen_images; dbg_unscaled = qvk.extent_unscaled;
-			dbg_taa_out = qvk.extent_taa_output; dbg_aa = qvk.effective_aa_mode; dbg_fsr3 = fsr3_enabled; dbg_scale = drs_effective_scale;
-			Com_Printf("vkpt extents: render %ux%u screen %ux%u unscaled %ux%u taa_out %ux%u aa_mode %d fsr3_frame %d fsr3_ctx %d drs %d ubo %dx%d\n",
-				qvk.extent_render.width, qvk.extent_render.height,
-				qvk.extent_screen_images.width, qvk.extent_screen_images.height,
-				qvk.extent_unscaled.width, qvk.extent_unscaled.height,
-				qvk.extent_taa_output.width, qvk.extent_taa_output.height,
-				qvk.effective_aa_mode, (int)fsr3_enabled, (int)vkpt_fsr3_is_enabled(), drs_effective_scale,
-				vkpt_refdef.uniform_buffer.width, vkpt_refdef.uniform_buffer.height);
-		}
-	}
-	{
-		VkCommandBuffer post_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-		int frame_denoiser_backend = ref_mode.denoiser_backend;
+		struct RICmd *post_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-		if (frame_denoiser_backend == DENOISER_NRD)
-		{
-	#ifdef CONFIG_VKPT_NRD
-			/* Keep NRD's prepare -> denoise -> composite sequence contiguous.
-			 * The composite pass writes back into the checkerboard layout, so the
-			 * interleave pass below still produces FLAT_COLOR, FLAT_MOTION and the
-			 * FSR3 inputs for TAA/upscaling. */
-            if (vkpt_refdef.uniform_buffer.flt_nrd_spec_confidence >= 0.5f) {
-                BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_NRD_CONFIDENCE_TRACE);
-                vkpt_pt_trace_nrd_confidence(post_cmd_buf);
-                END_PERF_MARKER(post_cmd_buf, PROFILER_NRD_CONFIDENCE_TRACE);
-                BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_NRD_CONFIDENCE_FILTER);
-                vkpt_nrd_filter_confidence(post_cmd_buf);
-                END_PERF_MARKER(post_cmd_buf, PROFILER_NRD_CONFIDENCE_FILTER);
-            }
-			BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_NRD_PREPARE);
-			VkResult nrd_result = vkpt_nrd_prepare(post_cmd_buf);
-			END_PERF_MARKER(post_cmd_buf, PROFILER_NRD_PREPARE);
-			if (nrd_result == VK_SUCCESS)
-			{
-				BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_NRD_DENOISE);
-				nrd_result = vkpt_nrd_denoise(post_cmd_buf, frame_time, !temporal_frame_valid);
-				END_PERF_MARKER(post_cmd_buf, PROFILER_NRD_DENOISE);
-			}
-			if (nrd_result == VK_SUCCESS)
-			{
-				BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_NRD_COMPOSITE);
-				nrd_result = vkpt_nrd_composite(post_cmd_buf);
-				END_PERF_MARKER(post_cmd_buf, PROFILER_NRD_COMPOSITE);
-			}
-			if (nrd_result != VK_SUCCESS || !vkpt_nrd_available())
-			{
-				/* Do not use a partially denoised frame as temporal history.  The
-				 * unfiltered compositing path below is safe for this frame. */
-				frame_denoiser_backend = DENOISER_DISABLED;
-				nrd_failed_this_frame = true;
-				temporal_frame_valid = false;
-			}
-		#else
-			/* Keep this path safe if a stale mode reaches a build without the
-			 * NRD bridge: use unfiltered compositing and reset history. */
-			frame_denoiser_backend = DENOISER_DISABLED;
-			nrd_failed_this_frame = true;
-			temporal_frame_valid = false;
-	#endif
-		}
-
-		if (frame_denoiser_backend == DENOISER_DISABLED)
-		{
-			BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_COMPOSITING);
-			vkpt_compositing(post_cmd_buf);
-			END_PERF_MARKER(post_cmd_buf, PROFILER_COMPOSITING);
-		}
+		BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_COMPOSITING);
+		vkpt_compositing(post_cmd_buf);
+		END_PERF_MARKER(post_cmd_buf, PROFILER_COMPOSITING);
 
 		vkpt_interleave(post_cmd_buf);
 
-		if (!fsr3_enabled || nrd_failed_this_frame)
+		if (!upscaler_active)
 		{
 			/* The UBO for this frame is already committed to qvk.extent_taa_output,
 			 * so the fallback pass must keep using it.  With flt_taa == AA_MODE_OFF
@@ -3505,26 +1944,20 @@ R_RenderFrame_RTX(refdef_t *fd)
 			vkpt_taa(post_cmd_buf);
 		}
 
-		if (fsr3_enabled && !nrd_failed_this_frame)
+		if (upscaler_active)
 		{
-			BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_FSR);
-			VkResult fsr3_result = vkpt_fsr3_dispatch(post_cmd_buf, frame_time <= 0.f ? frame_wallclock_time : frame_time,
+			BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_UPSCALE);
+			enum RIResult_e upscale_result = vkpt_upscaler_dispatch(post_cmd_buf, frame_time <= 0.f ? frame_wallclock_time : frame_time,
 				!temporal_frame_valid);
-			END_PERF_MARKER(post_cmd_buf, PROFILER_FSR);
-			if (fsr3_result != VK_SUCCESS)
+			END_PERF_MARKER(post_cmd_buf, PROFILER_UPSCALE);
+			if (upscale_result != RI_SUCCESS)
 			{
-				static bool fsr3_failure_reported = false;
-				if (!fsr3_failure_reported)
-				{
-					Com_WPrintf("FSR3: dispatch failed (VkResult %d), falling back to TAA output\n", (int)fsr3_result);
-					fsr3_failure_reported = true;
-				}
-				/* FSR3 failure invalidates its history.  The module must fall back
-				 * to the native TAA output on the next frame. */
-				fsr3_failed_this_frame = true;
-				fsr3_failed = true;
+				/* The module has reported the failure and latched the provider
+				 * off; from the next frame on the renderer owns the extent and
+				 * TAA resolves. Its history is invalid. */
+				upscaler_failed_this_frame = true;
 				temporal_frame_valid = false;
-				/* The failed dispatch must not leave the previous TAA_OUTPUT in use.
+				/* The failed resolve must not leave the previous TAA_OUTPUT in use.
 				 * Keep qvk.extent_taa_output at the extent the UBO was uploaded with;
 				 * the TAA pass resamples the render-resolution color up to it. */
 				vkpt_taa(post_cmd_buf);
@@ -3538,12 +1971,6 @@ R_RenderFrame_RTX(refdef_t *fd)
 		}
 		END_PERF_MARKER(post_cmd_buf, PROFILER_BLOOM);
 
-#ifdef VKPT_IMAGE_DUMPS
-		if (cvar_dump_image->integer)
-		{
-			copy_to_dump_texture(post_cmd_buf, VKPT_IMG_TAA_OUTPUT);
-		}
-#endif
 
 		BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_TONE_MAPPING);
 		if (cvar_tm_enable->integer != 0)
@@ -3553,16 +1980,19 @@ R_RenderFrame_RTX(refdef_t *fd)
 		END_PERF_MARKER(post_cmd_buf, PROFILER_TONE_MAPPING);
 
 		{
-			VkBufferCopy copyRegion = { 0, 0, sizeof(ReadbackBuffer) };
-			vkCmdCopyBuffer(post_cmd_buf, qvk.buf_readback.buffer, qvk.buf_readback_staging[qvk.current_frame_index].buffer, 1, &copyRegion);
+			ri_cmd_buffer_barrier(post_cmd_buf, ri_buffer_barrier(&qvk.buf_readback.ri, RI_RESOURCE_STATE_UNORDERED_ACCESS,
+				RI_RESOURCE_STATE_COPY_SRC, RI_STAGE_COMPUTE, RI_STAGE_COPY));
+			ri_cmd_copy_buffer(post_cmd_buf, vkpt_ri_device(), &qvk.buf_readback.ri, 0,
+				&qvk.buf_readback_staging[qvk.current_frame_index].ri, 0, sizeof(ReadbackBuffer));
 		}
 
-		_VK(vkpt_profiler_query(post_cmd_buf, PROFILER_FRAME_TIME, PROFILER_STOP));
+		RI_CHECK(vkpt_profiler_query(post_cmd_buf, PROFILER_FRAME_TIME, PROFILER_STOP));
+		vkpt_profiler_end_frame(post_cmd_buf);
 
-		vkpt_submit_command_buffer_simple(post_cmd_buf, qvk.queue_graphics, true);
+		vkpt_submit_command_buffer_simple(post_cmd_buf, qvk.queue_graphics);
 	}
 
-	temporal_frame_valid = ref_mode.enable_denoiser && !nrd_failed_this_frame && !fsr3_failed_this_frame;
+	temporal_frame_valid = ref_mode.enable_denoiser && !upscaler_failed_this_frame;
 	
 	frame_ready = true;
 	drs_last_frame_world = true;
@@ -3577,24 +2007,16 @@ R_RenderFrame_RTX(refdef_t *fd)
 static void temporal_cvar_changed(cvar_t *self)
 {
 	temporal_frame_valid = false;
-	fsr3_failed = false;
+	vkpt_upscaler_clear_failure();
 }
-
-#ifdef CONFIG_VKPT_NRD
-static void nrd_denoiser_cvar_changed(cvar_t *self)
-{
-	nrd_denoisers_changed = true;
-	temporal_cvar_changed(self);
-}
-#endif
 
 static void
 recreate_swapchain(void)
 {
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 	vkpt_destroy_all(VKPT_INIT_SWAPCHAIN_RECREATE);
 	destroy_swapchain();
-	SDL_Vulkan_GetDrawableSize(qvk.window, &qvk.draw_width, &qvk.draw_height);
+	get_sdl_drawable_size(&qvk.draw_width, &qvk.draw_height);
 	r_config.width = qvk.draw_width;
 	r_config.height = qvk.draw_height;
 	create_swapchain();
@@ -3646,18 +2068,8 @@ static void drs_process(void)
 	{
 		num_valid_frames = 0;
 
-		if (is_accumulation_rendering_active())
-			drs_effective_scale = max(100, scr_viewsize->integer);
-		else
-			drs_effective_scale = 0;
+		drs_effective_scale = 0;
 
-		return;
-	}
-
-	if (is_accumulation_rendering_active())
-	{
-		num_valid_frames = 0;
-		drs_effective_scale = max(cvar_drs_minscale->integer, cvar_drs_maxscale->integer);
 		return;
 	}
 
@@ -3720,6 +2132,13 @@ static void drs_process(void)
 	drs_effective_scale = drs_current_scale;
 }
 
+static bool window_has_area(void)
+{
+	int width = 0, height = 0;
+	get_sdl_drawable_size(&width, &height);
+	return width > 0 && height > 0 && vkpt_ri_window_has_area();
+}
+
 void
 R_BeginFrame_RTX(void)
 {
@@ -3727,26 +2146,17 @@ R_BeginFrame_RTX(void)
 
 	qvk.current_frame_index = qvk.frame_counter % MAX_FRAMES_IN_FLIGHT;
 
-	VkResult res_fence = vkWaitForFences(qvk.device, 1, qvk.fences_frame_sync + qvk.current_frame_index, VK_TRUE, ~((uint64_t) 0));
-	
-	if (res_fence == VK_ERROR_DEVICE_LOST)
-	{
-		// TODO implement a good error box or vid_restart or something
-		Com_EPrintf("Device lost!\n");
-		exit(1);
-	}
+	/* The frame that last used this slot's buffers must be over. */
+	ri_timeline_wait(&qvk.timeline_frame, vkpt_ri_device(), qvk.frame_end[qvk.current_frame_index]);
+
+	qvk.frame_active = false;
 
 	bool mode_changed = (qvk.draw_width != r_config.width) || (qvk.draw_height != r_config.height);
-	if (!qvk.swap_chain || mode_changed)
+	if (!qvk.swapchain || mode_changed)
 	{
-		VkSurfaceCapabilitiesKHR surf_capabilities;
-		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(qvk.physical_device, qvk.surface, &surf_capabilities);
-
 		// see if we're un-minimized again
-		if (surf_capabilities.currentExtent.width != 0 && surf_capabilities.currentExtent.height != 0)
-		{
+		if (window_has_area())
 			recreate_swapchain();
-		}
 	}
 
 	drs_process();
@@ -3756,9 +2166,9 @@ R_BeginFrame_RTX(void)
 	}
 
 	qvk.extent_render = get_render_extent();
-	qvk.gpu_slice_width = (qvk.extent_render.width + qvk.device_count - 1) / qvk.device_count;
+	qvk.gpu_slice_width = qvk.extent_render.width;
 	
-	VkExtent2D extent_screen_images = get_screen_image_extent();
+	vkpt_extent_t extent_screen_images = get_screen_image_extent();
 
 	if(!extents_equal(extent_screen_images, qvk.extent_screen_images) || (!!cvar_hdr->integer != qvk.surf_is_hdr) || (!!cvar_vsync->integer != qvk.surf_vsync))
 	{
@@ -3766,51 +2176,38 @@ R_BeginFrame_RTX(void)
 		recreate_swapchain();
 	}
 
-retry:;
+	/* Rebuild an outdated swapchain once; if the window is still changing, the next
+	 * frame tries again. */
+	for (int attempt = 0; ; attempt++)
+	{
+		if (!qvk.swapchain) // we're minimized, don't render
+			return;
 
-	if (!qvk.swap_chain) // we're minimized, don't render
-		return;
-
-#ifdef VKPT_DEVICE_GROUPS
-	VkAcquireNextImageInfoKHR acquire_info = {
-		.sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
-		.swapchain = qvk.swap_chain,
-		.timeout = (~((uint64_t) 0)),
-		.semaphore = qvk.semaphores[qvk.current_frame_index][0].image_available,
-		.fence = VK_NULL_HANDLE,
-		.deviceMask = (1 << qvk.device_count) - 1,
-	};
-
-	VkResult res_swapchain = vkAcquireNextImage2KHR(qvk.device, &acquire_info, &qvk.current_swap_chain_image_index);
-#else
-	VkResult res_swapchain = vkAcquireNextImageKHR(qvk.device, qvk.swap_chain, ~((uint64_t) 0),
-		qvk.semaphores[qvk.current_frame_index][0].image_available, VK_NULL_HANDLE, &qvk.current_swap_chain_image_index);
-#endif
-	if(res_swapchain == VK_ERROR_OUT_OF_DATE_KHR || res_swapchain == VK_SUBOPTIMAL_KHR) {
+		enum RISwapchainStatus_e status = vkpt_ri_acquire_image(&qvk.current_swap_chain_image_index);
+		if (status == RI_SWAPCHAIN_STATUS_OK)
+			break;
+		if (status == RI_SWAPCHAIN_STATUS_NOT_READY || attempt > 0)
+			return;
 		recreate_swapchain();
-		goto retry;
 	}
-	else if(res_swapchain != VK_SUCCESS) {
-		Com_EPrintf("Error %d in vkAcquireNextImageKHR\n", res_swapchain);
-	}
+
+	qvk.frame_active = true;
 
 	if (qvk.wait_for_idle_frames) {
-		vkDeviceWaitIdle(qvk.device);
+		vkpt_ri_wait_idle();
 		qvk.wait_for_idle_frames--;
 	}
-
-	vkResetFences(qvk.device, 1, qvk.fences_frame_sync + qvk.current_frame_index);
 
 	vkpt_reset_command_buffers(&qvk.cmd_buffers_graphics);
 	vkpt_reset_command_buffers(&qvk.cmd_buffers_transfer);
 
 	// Process the profiler queries - always enabled to support DRS
 	{
-		VkCommandBuffer reset_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		struct RICmd *reset_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-		_VK(vkpt_profiler_next_frame(reset_cmd_buf));
+		RI_CHECK(vkpt_profiler_next_frame(reset_cmd_buf));
 
-		vkpt_submit_command_buffer_simple(reset_cmd_buf, qvk.queue_graphics, true);
+		vkpt_submit_command_buffer_simple(reset_cmd_buf, qvk.queue_graphics);
 	}
 
 	vkpt_textures_destroy_unused();
@@ -3828,26 +2225,52 @@ R_EndFrame_RTX(void)
 {
 	LOG_FUNC();
 
-	if (!qvk.swap_chain)
+	if (!qvk.frame_active)
 	{
 		vkpt_draw_clear_stretch_pics();
 		return;
 	}
+	qvk.frame_active = false;
 
 	if(cvar_profiler->integer)
 		draw_profiler(cvar_flt_enable->integer != 0);
 	if(cvar_tm_debug->integer)
 		vkpt_tone_mapping_draw_debug();
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	struct RIDevice *dev = vkpt_ri_device();
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	struct RITexture *backbuffer = &qvk.swapchain->textures[qvk.current_swap_chain_image_index];
+
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(backbuffer, RI_RESOURCE_STATE_UNDEFINED,
+		RI_RESOURCE_STATE_RENDER_TARGET_READ, RI_STAGE_ALL_COMMANDS, 0));
+
+	struct RIRenderingAttachment color = {
+		.view    = qvk.swapchain->views[qvk.current_swap_chain_image_index],
+		.loadOp  = RI_ATTACHMENT_LOAD_OP_CLEAR,
+		.storeOp = RI_ATTACHMENT_STORE_OP_STORE,
+		.clearValue.color = { 0.f, 0.f, 0.f, 1.f },
+	};
+	struct RIBeginRenderingDesc rendering = {
+		.renderArea = { .width = qvk.extent_unscaled.width, .height = qvk.extent_unscaled.height },
+		.colorCount = 1,
+		.colors     = &color,
+	};
+	ri_cmd_begin_rendering(cmd_buf, dev, &rendering);
+
+	/* RI's viewports have y pointing up in clip space on every backend. */
+	const struct RIViewport viewport = { 0.f, (float)qvk.extent_unscaled.height,
+		(float)qvk.extent_unscaled.width, -(float)qvk.extent_unscaled.height, 0.f, 1.f, false };
+	const struct RIRect scissor = { 0, 0, qvk.extent_unscaled.width, qvk.extent_unscaled.height };
+	ri_cmd_set_viewport(cmd_buf, dev, &viewport);
+	ri_cmd_set_scissor(cmd_buf, dev, &scissor);
 
 	if (frame_ready)
 	{
 		bool waterwarp = (vkpt_refdef.fd->rdflags & RDF_UNDERWATER) && cvar_pt_waterwarp->integer;
-		/* Filter only when the blit itself rescales (TAAU and FSR3 already
+		/* Filter only when the blit itself rescales (TAAU and the upscalers already
 		 * produce display-resolution output), and keep upstream's exception
 		 * for the exact 2x case without dynamic resolution. */
-		VkExtent2D extent_unscaled_half = { qvk.extent_unscaled.width / 2, qvk.extent_unscaled.height / 2 };
+		vkpt_extent_t extent_unscaled_half = { qvk.extent_unscaled.width / 2, qvk.extent_unscaled.height / 2 };
 		bool blit_rescales = !extents_equal(qvk.extent_taa_output, qvk.extent_unscaled);
 		bool exact_half = extents_equal(qvk.extent_taa_output, extent_unscaled_half) && drs_effective_scale == 0;
 		vkpt_final_blit(cmd_buf, VKPT_IMG_TAA_OUTPUT, qvk.extent_taa_output,
@@ -3858,75 +2281,46 @@ R_EndFrame_RTX(void)
 
 	vkpt_draw_submit_stretch_pics(cmd_buf);
 
-	VkSemaphore wait_semaphores[] = { qvk.semaphores[qvk.current_frame_index][0].image_available };
-	VkPipelineStageFlags wait_stages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-	uint32_t wait_device_indices[] = { 0 };
+	ri_cmd_end_rendering(cmd_buf, dev);
 
-	VkSemaphore signal_semaphores[VKPT_MAX_GPUS];
-	uint32_t signal_device_indices[VKPT_MAX_GPUS];
-	for (int gpu = 0; gpu < qvk.device_count; gpu++)
+	/* The image is gone once it is presented, so keep a copy for screenshots. */
+	if (!ri_texture_is_empty(&qvk.screenshot_image))
 	{
-		signal_semaphores[gpu] = qvk.semaphores[qvk.current_frame_index][gpu].render_finished;
-		signal_device_indices[gpu] = gpu;
-	}
-
-	vkpt_submit_command_buffer(
-		cmd_buf,
-		qvk.queue_graphics,
-		(1 << qvk.device_count) - 1,
-		LENGTH(wait_semaphores), wait_semaphores, wait_stages, wait_device_indices,
-		qvk.device_count, signal_semaphores, signal_device_indices,
-		qvk.fences_frame_sync[qvk.current_frame_index]);
-
-
-#ifdef VKPT_IMAGE_DUMPS
-	if (cvar_dump_image->integer) {
-		_VK(vkQueueWaitIdle(qvk.queue_graphics));
-
-		VkImageSubresource subresource = {
-			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-			.arrayLayer = 0,
-			.mipLevel = 0
+		const struct RITextureBarrier to_copy[] = {
+			ri_texture_barrier(backbuffer, RI_RESOURCE_STATE_RENDER_TARGET,
+				RI_RESOURCE_STATE_COPY_SRC, 0, RI_STAGE_COPY),
+			ri_texture_barrier(&qvk.screenshot_image, RI_RESOURCE_STATE_UNDEFINED,
+				RI_RESOURCE_STATE_COPY_DST, RI_STAGE_COPY, RI_STAGE_COPY),
 		};
-
-		VkSubresourceLayout subresource_layout;
-		vkGetImageSubresourceLayout(qvk.device, qvk.dump_image, &subresource, &subresource_layout);
-
-		void *data;
-		_VK(vkMapMemory(qvk.device, qvk.dump_image_memory, 0, qvk.dump_image_memory_size, 0, &data));
-		save_to_pfm_file("color_buffer", qvk.frame_counter, IMG_WIDTH, IMG_HEIGHT, (char *)data, subresource_layout.rowPitch, 0);
-		vkUnmapMemory(qvk.device, qvk.dump_image_memory);
-
-		Cvar_SetInteger(cvar_dump_image, 0, FROM_CODE);
+		ri_cmd_texture_barriers(cmd_buf, LENGTH(to_copy), to_copy);
+		const struct RIImageCopyDesc copy = {
+			.width = qvk.extent_unscaled.width, .height = qvk.extent_unscaled.height, .depth = 1,
+		};
+		ri_cmd_copy_image(cmd_buf, dev, backbuffer, &qvk.screenshot_image, &copy);
+		const struct RITextureBarrier after_copy[] = {
+			ri_texture_barrier(backbuffer, RI_RESOURCE_STATE_COPY_SRC,
+				RI_RESOURCE_STATE_PRESENT, RI_STAGE_COPY, RI_STAGE_ALL_COMMANDS),
+			ri_texture_barrier(&qvk.screenshot_image, RI_RESOURCE_STATE_COPY_DST,
+				RI_RESOURCE_STATE_COPY_SRC, RI_STAGE_COPY, RI_STAGE_COPY),
+		};
+		ri_cmd_texture_barriers(cmd_buf, LENGTH(after_copy), after_copy);
 	}
-#endif
-
-	VkPresentInfoKHR present_info = {
-		.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-		.waitSemaphoreCount = qvk.device_count,
-		.pWaitSemaphores    = signal_semaphores,
-		.swapchainCount     = 1,
-		.pSwapchains        = &qvk.swap_chain,
-		.pImageIndices      = &qvk.current_swap_chain_image_index,
-		.pResults           = NULL,
-	};
-
-#ifdef VKPT_DEVICE_GROUPS
-	uint32_t present_device_mask = 1;
-	VkDeviceGroupPresentInfoKHR group_present_info = {
-		.sType				= VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR,
-		.swapchainCount		= 1,
-		.pDeviceMasks		= &present_device_mask,
-		.mode				= VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR,
-	};
-
-	if (qvk.device_count > 1) {
-		present_info.pNext = &group_present_info;
+	else
+	{
+		ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(backbuffer, RI_RESOURCE_STATE_RENDER_TARGET,
+			RI_RESOURCE_STATE_PRESENT, 0, RI_STAGE_ALL_COMMANDS));
 	}
-#endif
 
-	VkResult res_present = vkQueuePresentKHR(qvk.queue_graphics, &present_info);
-	if(res_present == VK_ERROR_OUT_OF_DATE_KHR || res_present == VK_SUBOPTIMAL_KHR) {
+	struct RISwapchainSubmitSync sync;
+	ri_swapchain_submit_sync(qvk.swapchain, &sync);
+
+	const uint64_t frame_end = ri_timeline_next(&qvk.timeline_frame);
+	qvk.frame_end[qvk.current_frame_index] = frame_end;
+	const struct RITimelineOp signals[2] = { { &qvk.timeline_frame, frame_end }, sync.signal };
+	vkpt_submit_command_buffer(cmd_buf, qvk.queue_graphics, sync.count, &sync.wait, 1 + sync.count, signals);
+
+	enum RISwapchainStatus_e status = vkpt_ri_present();
+	if (status == RI_SWAPCHAIN_STATUS_OUT_OF_DATE || status == RI_SWAPCHAIN_STATUS_SUBOPTIMAL) {
 		recreate_swapchain();
 	}
 	qvk.frame_counter++;
@@ -3975,26 +2369,17 @@ static float halton(int base, int index) {
 	return r;
 };
 
-// Autocompletion support for ray_tracing_api cvar
-static void ray_tracing_api_g(genctx_t *ctx)
-{
-	Prompt_AddMatch(ctx, "auto");
-	Prompt_AddMatch(ctx, "query");
-	Prompt_AddMatch(ctx, "pipeline");
-}
-
 /* called when the library is loaded */
 ref_type_t
 R_Init_RTX(bool total)
 {
 	registration_sequence = 1;
 
-	if (!vid.init(GAPI_VULKAN)) {
+	if (!vid.init(VKPT_USE_METAL ? GAPI_METAL : GAPI_VULKAN)) {
 		Com_Error(ERR_FATAL, "VID_Init failed\n");
 		return REF_TYPE_NONE;
 	}
 
-    extern SDL_Window *get_sdl_window(void);
     qvk.window = get_sdl_window();
 
 	cvar_profiler = Cvar_Get("profiler", "0", 0);
@@ -4003,7 +2388,6 @@ R_Init_RTX(bool total)
 	cvar_vsync = Cvar_Get("vid_vsync", "0", CVAR_ARCHIVE);
 	cvar_vsync->changed = NULL; // in case the GL renderer has set it
 	cvar_hdr = Cvar_Get("vid_hdr", "0", CVAR_ARCHIVE);
-	cvar_pt_caustics = Cvar_Get("pt_caustics", "1", CVAR_ARCHIVE);
 	cvar_pt_enable_nodraw = Cvar_Get("pt_enable_nodraw", "0", 0);
 	/* Synthesize materials for surfaces with LIGHT flag.
 	 * 0: disabled
@@ -4033,12 +2417,6 @@ R_Init_RTX(bool total)
 	// 2 -> also surfaces with SKY, LIGHT, and NODRAW flags set become invisible portal lights
 	// Nonzero settings should only be used for custom maps where sky surfaces are marked properly for Q2RTX.
 	cvar_pt_bsp_sky_lights = Cvar_Get("pt_bsp_sky_lights", "0", 0);
-
-	// 0 -> disabled, regular pause; 1 -> enabled; 2 -> enabled, hide GUI
-	cvar_pt_accumulation_rendering = Cvar_Get("pt_accumulation_rendering", "1", CVAR_ARCHIVE);
-
-	// number of frames to accumulate with linear weights in accumulation rendering modes
-	cvar_pt_accumulation_rendering_framenum = Cvar_Get("pt_accumulation_rendering_framenum", "500", 0);
 
 	// 0 -> perspective, 1 -> cylindrical
 	cvar_pt_projection = Cvar_Get("pt_projection", "0", CVAR_ARCHIVE);
@@ -4070,13 +2448,7 @@ R_Init_RTX(bool total)
 	// waterwarp effect
 	cvar_pt_waterwarp = Cvar_Get("pt_waterwarp", "0", CVAR_ARCHIVE);
 
-#ifdef VKPT_DEVICE_GROUPS
-	cvar_sli = Cvar_Get("sli", "1", CVAR_REFRESH | CVAR_ARCHIVE);
-#endif
 
-#ifdef VKPT_IMAGE_DUMPS
-	cvar_dump_image = Cvar_Get("dump_image", "0", 0);
-#endif
 
 	scr_viewsize = Cvar_Get("viewsize", "100", CVAR_ARCHIVE);
 	scr_viewsize->changed = viewsize_changed;
@@ -4085,24 +2457,21 @@ R_Init_RTX(bool total)
 	cvar_tm_blend_enable = Cvar_Get("tm_blend_enable", "1", CVAR_ARCHIVE);
 
 	drs_init();
-	vkpt_fsr3_init_cvars();
+	vkpt_upscaler_init_cvars();
 
+#ifdef _WIN32
 	// Minimum NVIDIA driver version - this is a cvar in case something changes in the future,
 	// and the current test no longer works.
 	cvar_min_driver_version_nvidia = Cvar_Get("min_driver_version_nvidia", "460.82", 0);
 
 	// Minimum AMD driver version
 	cvar_min_driver_version_amd = Cvar_Get("min_driver_version_amd", "21.1.1", 0);
+#endif
 
-	// Selects which RT API to use:
-	//  auto     - automatic selection based on the GPU
-	//  query    - prefer KHR_ray_query
-	//  pipeline - prefer KHR_ray_tracing_pipeline
-	cvar_ray_tracing_api = Cvar_Get("ray_tracing_api", "auto", CVAR_REFRESH | CVAR_ARCHIVE);
-	cvar_ray_tracing_api->generator = &ray_tracing_api_g;
-
+#if (!VKPT_USE_METAL)
 	// When nonzero, the Vulkan validation layer is requested
 	cvar_vk_validation = Cvar_Get("vk_validation", "0", CVAR_REFRESH | CVAR_ARCHIVE);
+#endif
 
 #if USE_DEBUG
 	// Testing: force a colored shell on all entities
@@ -4117,33 +2486,7 @@ R_Init_RTX(bool total)
 	UBO_CVAR_LIST
 #undef UBO_CVAR_LIST
 
-	cvar_flt_temporal_hf->changed = temporal_cvar_changed;
-	cvar_flt_temporal_lf->changed = temporal_cvar_changed;
-	cvar_flt_temporal_spec->changed = temporal_cvar_changed;
 	cvar_flt_enable->changed = temporal_cvar_changed;
-#ifdef CONFIG_VKPT_NRD
-	cvar_flt_nrd_spec_denoiser->flags |= CVAR_ARCHIVE;
-	cvar_flt_nrd_spec_denoiser->changed = nrd_denoiser_cvar_changed;
-    cvar_flt_nrd_spec_sh->flags |= CVAR_ARCHIVE;
-    cvar_flt_nrd_spec_sh->changed = nrd_denoiser_cvar_changed;
-    cvar_t *nrd_settings[] = { cvar_flt_nrd_spec_antilag, cvar_flt_nrd_spec_confidence,
-        cvar_flt_nrd_spec_history_seconds, cvar_flt_nrd_spec_lobe_scale };
-    for (unsigned i = 0; i < LENGTH(nrd_settings); i++) {
-        nrd_settings[i]->flags |= CVAR_ARCHIVE;
-        nrd_settings[i]->changed = temporal_cvar_changed;
-    }
-#endif
-
-	cvar_pt_dof->changed = accumulation_cvar_changed;
-	cvar_pt_aperture->changed = accumulation_cvar_changed;
-	cvar_pt_aperture_type->changed = accumulation_cvar_changed;
-	cvar_pt_aperture_angle->changed = accumulation_cvar_changed;
-	cvar_pt_focus->changed = accumulation_cvar_changed;
-	cvar_pt_freecam->changed = accumulation_cvar_changed;
-	cvar_pt_projection->changed = accumulation_cvar_changed;
-
-	cvar_pt_num_bounce_rays->flags |= CVAR_ARCHIVE;
-
 	cvar_ui_hdr_nits = Cvar_Get("ui_hdr_nits", "300", 0);
 
 	qvk.draw_width  = r_config.width;
@@ -4153,19 +2496,17 @@ R_Init_RTX(bool total)
 	IMG_GetPalette();
 	MOD_Init();
 	
-	if(!init_vulkan()) {
-		Com_Error(ERR_FATAL, "Couldn't initialize Vulkan.\n");
+	if(!init_device()) {
+		Com_Error(ERR_FATAL, "Couldn't initialize %s.\n", VKPT_USE_METAL ? "Metal" : "Vulkan");
 		return REF_TYPE_NONE;
 	}
 
-	_VK(create_command_pool_and_fences());
-	_VK(create_swapchain());
+	RI_CHECK(create_command_rings_and_timelines());
+	RI_CHECK(create_swapchain());
 
-	vkpt_load_shader_modules();
-
-	_VK(vkpt_initialize_all(VKPT_INIT_DEFAULT));
-	_VK(vkpt_initialize_all(VKPT_INIT_RELOAD_SHADER));
-	_VK(vkpt_initialize_all(VKPT_INIT_SWAPCHAIN_RECREATE));
+	RI_CHECK(vkpt_initialize_all(VKPT_INIT_DEFAULT));
+	RI_CHECK(vkpt_initialize_all(VKPT_INIT_RELOAD_SHADER));
+	RI_CHECK(vkpt_initialize_all(VKPT_INIT_SWAPCHAIN_RECREATE));
 
 	Cmd_AddCommand("reload_shader", (xcommand_t)&vkpt_reload_shader);
 	Cmd_AddCommand("reload_textures", (xcommand_t)&vkpt_reload_textures);
@@ -4192,9 +2533,10 @@ R_Init_RTX(bool total)
 void
 R_Shutdown_RTX(bool total)
 {
+	vkpt_upscaler_shutdown_cvars();
 	vkpt_freecam_reset();
 
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	// Persist current DRS scale
 	if (drs_current_scale != 0)
@@ -4217,11 +2559,10 @@ R_Shutdown_RTX(bool total)
 	IMG_FreeAll();
 	vkpt_textures_destroy_unused();
 
-	_VK(vkpt_destroy_all(VKPT_INIT_DEFAULT));
-	vkpt_destroy_shader_modules();
+	RI_CHECK(vkpt_destroy_all(VKPT_INIT_DEFAULT));
 
-	if(destroy_vulkan()) {
-		Com_EPrintf("destroy_vulkan failed\n");
+	if(destroy_device()) {
+		Com_EPrintf("destroy_device failed\n");
 	}
 
 	IMG_Shutdown();
@@ -4229,228 +2570,106 @@ R_Shutdown_RTX(bool total)
 	vid.shutdown();
 }
 
-// for screenshots
+// for screenshots: copies the last frame into a new buffer, tightly packed
+static bool
+read_back_frame(BufferResource_t *readback, uint32_t bytes_per_pixel)
+{
+	const uint32_t width = qvk.extent_unscaled.width, height = qvk.extent_unscaled.height;
+
+	if (ri_texture_is_empty(&qvk.screenshot_image) || qvk.frame_counter == 0)
+		return false;
+	if (buffer_create(readback, (size_t)width * height * bytes_per_pixel, RI_BUFFER_USAGE_TRANSFER_DST,
+			RI_MEMORY_HOST_READBACK) != RI_SUCCESS)
+		return false;
+
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	const struct RIBufferTextureCopyDesc copy = {
+		.bufferRowLength = width, .bufferImageHeight = height,
+		.bytesPerRow = width * bytes_per_pixel, .bytesPerImage = width * height * bytes_per_pixel,
+		.width = width, .height = height, .depth = 1,
+	};
+	/* R_EndFrame left the image ready to be copied from. */
+	ri_cmd_copy_texture_to_buffer(cmd_buf, vkpt_ri_device(), &qvk.screenshot_image, &readback->ri, &copy);
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
+	vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
+	return true;
+}
+
 void
 IMG_ReadPixels_RTX(screenshot_t *s)
 {
-	if (qvk.surf_format.format != VK_FORMAT_B8G8R8A8_SRGB &&
-		qvk.surf_format.format != VK_FORMAT_R8G8B8A8_SRGB)
+	const uint32_t format = qvk.swapchain ? qvk.swapchain->format : RI_FORMAT_UNKNOWN;
+	if (format != RI_FORMAT_BGRA8_SRGB && format != RI_FORMAT_RGBA8_SRGB)
 	{
-		Com_EPrintf("IMG_ReadPixels: unsupported swap chain format (%d)!\n", qvk.surf_format.format);
+		Com_EPrintf("IMG_ReadPixels: unsupported swap chain format (%u)!\n", format);
 		return;
 	}
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	VkImage swap_chain_image = qvk.swap_chain_images[qvk.current_swap_chain_image_index];
-
-	VkImageSubresourceRange subresource_range = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel = 0,
-		.levelCount = 1,
-		.baseArrayLayer = 0,
-		.layerCount = 1
-	};
-		
-	IMAGE_BARRIER(cmd_buf,
-		.image = swap_chain_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-	);
-
-	IMAGE_BARRIER_STAGES(cmd_buf,
-		VK_PIPELINE_STAGE_HOST_BIT,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		.image = qvk.screenshot_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-	);
-
-	VkImageCopy img_copy_region = {
-		.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-		.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-		.extent = { qvk.extent_unscaled.width, qvk.extent_unscaled.height, 1 }
-	};
-
-	vkCmdCopyImage(cmd_buf,
-		swap_chain_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		qvk.screenshot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		1, &img_copy_region);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = swap_chain_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.dstAccessMask = 0,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
-	);
-
-	IMAGE_BARRIER_STAGES(cmd_buf,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT,
-		.image = qvk.screenshot_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL
-	);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, false);
-	vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
-
-	VkImageSubresource subresource = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.arrayLayer = 0,
-		.mipLevel = 0
-	};
-
-	VkSubresourceLayout subresource_layout;
-	vkGetImageSubresourceLayout(qvk.device, qvk.screenshot_image, &subresource, &subresource_layout);
-
-	void *device_data;
-	_VK(vkMapMemory(qvk.device, qvk.screenshot_image_memory, 0, qvk.screenshot_image_memory_size, 0, &device_data));
-	
-	int pitch = qvk.extent_unscaled.width * 3;
-	s->pixels = FS_AllocTempMem(pitch * qvk.extent_unscaled.height);
-
-	for (int row = 0; row < qvk.extent_unscaled.height; row++)
+	BufferResource_t readback;
+	if (!read_back_frame(&readback, 4))
 	{
-		byte* src_row = (byte*)device_data + subresource_layout.rowPitch * row;
-		byte* dst_row = s->pixels + pitch * (qvk.extent_unscaled.height - row - 1);
+		Com_EPrintf("IMG_ReadPixels: there is no frame to read\n");
+		return;
+	}
+	const byte *device_data = buffer_map(&readback);
 
-		if (qvk.surf_format.format == VK_FORMAT_B8G8R8A8_SRGB)
+	const int width = qvk.extent_unscaled.width, height = qvk.extent_unscaled.height;
+	const int red = (format == RI_FORMAT_BGRA8_SRGB) ? 2 : 0;
+	int pitch = width * 3;
+	s->pixels = FS_AllocTempMem(pitch * height);
+
+	for (int row = 0; row < height; row++)
+	{
+		const byte* src_row = device_data + (size_t)width * 4 * row;
+		byte* dst_row = s->pixels + pitch * (height - row - 1);
+
+		for (int col = 0; col < width; col++)
 		{
-			for (int col = 0; col < qvk.extent_unscaled.width; col++)
-			{
-				dst_row[0] = src_row[2];
-				dst_row[1] = src_row[1];
-				dst_row[2] = src_row[0];
+			dst_row[0] = src_row[red];
+			dst_row[1] = src_row[1];
+			dst_row[2] = src_row[2 - red];
 
-				src_row += 4;
-				dst_row += 3;
-			}
-		}
-		else // must be VK_FORMAT_R8G8B8A8_SRGB then
-		{
-			for (int col = 0; col < qvk.extent_unscaled.width; col++)
-			{
-				dst_row[0] = src_row[0];
-				dst_row[1] = src_row[1];
-				dst_row[2] = src_row[2];
-
-				src_row += 4;
-				dst_row += 3;
-			}
+			src_row += 4;
+			dst_row += 3;
 		}
 	}
 
-	vkUnmapMemory(qvk.device, qvk.screenshot_image_memory);
+	buffer_unmap(&readback);
+	buffer_destroy(&readback);
 
-	s->width = qvk.extent_unscaled.width;
-	s->height = qvk.extent_unscaled.height;
+	s->width = width;
+	s->height = height;
 	s->rowbytes = pitch;
 }
 
 void
 IMG_ReadPixelsHDR_RTX(screenshot_t *s)
 {
-	if (qvk.surf_format.format != VK_FORMAT_R16G16B16A16_SFLOAT)
+	const uint32_t format = qvk.swapchain ? qvk.swapchain->format : RI_FORMAT_UNKNOWN;
+	if (format != RI_FORMAT_RGBA16_SFLOAT)
 	{
-		Com_EPrintf("IMG_ReadPixelsHDR: unsupported swap chain format (%d)!\n", qvk.surf_format.format);
+		Com_EPrintf("IMG_ReadPixelsHDR: unsupported swap chain format (%u)!\n", format);
 		return;
 	}
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	VkImage swap_chain_image = qvk.swap_chain_images[qvk.current_swap_chain_image_index];
-
-	VkImageSubresourceRange subresource_range = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel = 0,
-		.levelCount = 1,
-		.baseArrayLayer = 0,
-		.layerCount = 1
-	};
-		
-	IMAGE_BARRIER(cmd_buf,
-		.image = swap_chain_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-	);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = qvk.screenshot_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-	);
-
-	VkImageCopy img_copy_region = {
-		.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-		.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-		.extent = { qvk.extent_unscaled.width, qvk.extent_unscaled.height, 1 }
-	};
-
-	vkCmdCopyImage(cmd_buf,
-		swap_chain_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		qvk.screenshot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		1, &img_copy_region);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = swap_chain_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		.dstAccessMask = 0,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
-	);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = qvk.screenshot_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL
-	);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, false);
-	vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
-
-	VkImageSubresource subresource = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.arrayLayer = 0,
-		.mipLevel = 0
-	};
-
-	VkSubresourceLayout subresource_layout;
-	vkGetImageSubresourceLayout(qvk.device, qvk.screenshot_image, &subresource, &subresource_layout);
-
-	void *device_data;
-	_VK(vkMapMemory(qvk.device, qvk.screenshot_image_memory, 0, qvk.screenshot_image_memory_size, 0, &device_data));
-	
-	int pitch = qvk.extent_unscaled.width * 3;
-	s->pixels = FS_AllocTempMem(pitch * qvk.extent_unscaled.height * sizeof(float));
-
-	for (int row = 0; row < qvk.extent_unscaled.height; row++)
+	BufferResource_t readback;
+	if (!read_back_frame(&readback, 8))
 	{
-		uint16_t* src_row = (uint16_t*)((byte*)device_data + subresource_layout.rowPitch * row);
-		float* dst_row = (float*)s->pixels + pitch * (qvk.extent_unscaled.height - row - 1);
+		Com_EPrintf("IMG_ReadPixelsHDR: there is no frame to read\n");
+		return;
+	}
+	const uint16_t *device_data = buffer_map(&readback);
 
-		for (int col = 0; col < qvk.extent_unscaled.width; col++)
+	const int width = qvk.extent_unscaled.width, height = qvk.extent_unscaled.height;
+	int pitch = width * 3;
+	s->pixels = FS_AllocTempMem(pitch * height * sizeof(float));
+
+	for (int row = 0; row < height; row++)
+	{
+		const uint16_t* src_row = device_data + (size_t)width * 4 * row;
+		float* dst_row = (float*)s->pixels + pitch * (height - row - 1);
+
+		for (int col = 0; col < width; col++)
 		{
 			dst_row[0] = halfToFloat(src_row[0]);
 			dst_row[1] = halfToFloat(src_row[1]);
@@ -4461,10 +2680,11 @@ IMG_ReadPixelsHDR_RTX(screenshot_t *s)
 		}
 	}
 
-	vkUnmapMemory(qvk.device, qvk.screenshot_image_memory);
+	buffer_unmap(&readback);
+	buffer_destroy(&readback);
 
-	s->width = qvk.extent_unscaled.width;
-	s->height = qvk.extent_unscaled.height;
+	s->width = width;
+	s->height = height;
 	s->rowbytes = pitch * sizeof(float);
 }
 
@@ -4548,7 +2768,8 @@ R_BeginRegistration_RTX(const char *name)
 	registration_sequence++;
 	LOG_FUNC();
 	Com_Printf("loading %s\n", name);
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
+	vkpt_rc_reset();
 
 	vkpt_fog_reset();
 
@@ -4581,8 +2802,7 @@ R_BeginRegistration_RTX(const char *name)
 	bsp_world_model = bsp;
 	bsp_mesh_register_textures(bsp);
 	bsp_mesh_create_from_bsp(&vkpt_refdef.bsp_mesh_world, bsp, name);
-	vkpt_light_buffers_create(&vkpt_refdef.bsp_mesh_world);
-	_VK(vkpt_vertex_buffer_upload_bsp_mesh(&vkpt_refdef.bsp_mesh_world));
+	RI_CHECK(vkpt_vertex_buffer_upload_bsp_mesh(&vkpt_refdef.bsp_mesh_world));
 	vkpt_refdef.bsp_mesh_world_loaded = 1;
 	bsp = NULL;
 	world_anim_frame = 0;
@@ -4590,7 +2810,7 @@ R_BeginRegistration_RTX(const char *name)
 	Cvar_Set("sv_novis", vkpt_refdef.bsp_mesh_world.num_cameras > 0 ? "1" : "0");
 
 	// register physical sky attributes based on map name lookup
-	vkpt_physical_sky_beginRegistration();
+		vkpt_physical_sky_beginRegistration();
 	UpdatePhysicalSkyCVars();
 
 	vkpt_physical_sky_latch_local_time();
@@ -4609,190 +2829,67 @@ R_EndRegistration_RTX(void)
 {
 	LOG_FUNC();
 	
-	vkpt_physical_sky_endRegistration();
+		vkpt_physical_sky_endRegistration();
 
 	IMG_FreeUnused();
 	MOD_FreeUnused();
 	MAT_FreeUnused();
 }
 
-VkCommandBuffer vkpt_begin_command_buffer(cmd_buf_group_t* group)
+struct RICmd *vkpt_begin_command_buffer(cmd_buf_group_t* group)
 {
-	if (group->used_this_frame == group->count_per_frame)
-	{
-		uint32_t new_count = max(4, group->count_per_frame * 2);
-		VkCommandBuffer* new_buffers = Z_Mallocz(new_count * MAX_FRAMES_IN_FLIGHT * sizeof(VkCommandBuffer));
+	/* The buffer comes from the ring's pool for the current frame, reset and
+	 * already recording. */
+	struct RICmd *cmd_buf = vkpt_ri_ring_begin(group->ring);
 
-		for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
-		{
-			if (group->count_per_frame > 0)
-			{
-				memcpy(new_buffers + new_count * frame, group->buffers + group->count_per_frame * frame, group->count_per_frame * sizeof(VkCommandBuffer));
-			}
-
-			VkCommandBufferAllocateInfo cmd_buf_alloc_info = {
-				.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-				.commandPool = group->command_pool,
-				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-				.commandBufferCount = new_count - group->count_per_frame
-			};
-
-			_VK(vkAllocateCommandBuffers(qvk.device, &cmd_buf_alloc_info, new_buffers + new_count * frame + group->count_per_frame));
-		}
-
-#ifdef USE_DEBUG
-		void** new_addrs = Z_Mallocz(new_count * MAX_FRAMES_IN_FLIGHT * sizeof(void*));
-
-		if (group->count_per_frame > 0)
-		{
-			for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
-			{
-				memcpy(new_addrs + new_count * frame, group->buffer_begin_addrs + group->count_per_frame * frame, group->count_per_frame * sizeof(void*));
-			}
-		}
-
-		Z_Free(group->buffer_begin_addrs);
-		group->buffer_begin_addrs = new_addrs;
-#endif
-
-		Z_Free(group->buffers);
-		group->buffers = new_buffers;
-		group->count_per_frame = new_count;
-	}
-
-	VkCommandBuffer cmd_buf = group->buffers[group->count_per_frame * qvk.current_frame_index + group->used_this_frame];
-
-	VkCommandBufferBeginInfo begin_info = {
-		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-		.pInheritanceInfo = NULL,
-	};
-	_VK(vkResetCommandBuffer(cmd_buf, 0));
-	_VK(vkBeginCommandBuffer(cmd_buf, &begin_info));
-
-
-#ifdef USE_DEBUG
-	void** begin_addr = group->buffer_begin_addrs + group->count_per_frame * qvk.current_frame_index + group->used_this_frame;
-
-#if (defined __GNUC__)
-	*begin_addr = __builtin_return_address(0);
-#elif (defined _MSC_VER)
-	*begin_addr = _ReturnAddress();
-#else
-	*begin_addr = NULL;
-#endif
-#endif
-
-	group->used_this_frame += 1;
+	if (!cmd_buf)
+		Com_Error(ERR_FATAL, "Out of command buffers for frame slot %u.", qvk.current_frame_index);
 
 	return cmd_buf;
 }
 
 void vkpt_free_command_buffers(cmd_buf_group_t* group)
 {
-	if (group->count_per_frame == 0)
-		return;
-
-	vkFreeCommandBuffers(qvk.device, group->command_pool, group->count_per_frame * MAX_FRAMES_IN_FLIGHT, group->buffers);
-
-	Z_Freep((void**)&group->buffers);
-
-#ifdef USE_DEBUG
-	Z_Freep((void**)&group->buffer_begin_addrs);
-#endif
-
-	group->count_per_frame = 0;
-	group->used_this_frame = 0;
+	vkpt_ri_ring_destroy(group->ring);
+	group->ring = NULL;
 }
 
 void vkpt_reset_command_buffers(cmd_buf_group_t* group)
 {
-	group->used_this_frame = 0;
-
-#if 0 // defined(USE_DEBUG)
-	for (int i = 0; i < group->count_per_frame; i++)
-	{
-		void* addr = group->buffer_begin_addrs[group->count_per_frame * qvk.current_frame_index + i];
-		//seth: this seems unrelated to the raytracing changes, but skip it until raytracing is working
-		//assert(addr == 0);
-	}
-#endif
+	vkpt_ri_ring_rewind(group->ring, qvk.current_frame_index);
 }
 
-void vkpt_wait_idle(VkQueue queue, cmd_buf_group_t* group)
+void vkpt_wait_idle(struct RIQueue *queue, cmd_buf_group_t* group)
 {
-	vkQueueWaitIdle(queue);
+	ri_queue_wait_idle(queue, vkpt_ri_device());
 	vkpt_reset_command_buffers(group);
 }
 
 void vkpt_submit_command_buffer(
-	VkCommandBuffer cmd_buf,
-	VkQueue queue,
-	uint32_t execute_device_mask,
-	int wait_semaphore_count,
-	VkSemaphore* wait_semaphores,
-	VkPipelineStageFlags* wait_stages,
-	uint32_t* wait_device_indices,
-	int signal_semaphore_count,
-	VkSemaphore* signal_semaphores,
-	uint32_t* signal_device_indices,
-	VkFence fence)
+	struct RICmd *cmd_buf,
+	struct RIQueue *queue,
+	uint32_t wait_count,
+	const struct RITimelineOp *waits,
+	uint32_t signal_count,
+	const struct RITimelineOp *signals)
 {
-	_VK(vkEndCommandBuffer(cmd_buf));
+	ri_cmd_end(cmd_buf, vkpt_ri_device());
 
-	VkSubmitInfo submit_info = {
-		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-		.waitSemaphoreCount = wait_semaphore_count,
-		.pWaitSemaphores = wait_semaphores,
-		.pWaitDstStageMask = wait_stages,
-		.signalSemaphoreCount = signal_semaphore_count,
-		.pSignalSemaphores = signal_semaphores,
-		.commandBufferCount = 1,
-		.pCommandBuffers = &cmd_buf,
+	const struct RISubmitDesc submit = {
+		.cmds = &cmd_buf, .cmdCount = 1,
+		.waits = waits, .waitCount = wait_count,
+		.signals = signals, .signalCount = signal_count,
 	};
 
-#ifdef VKPT_DEVICE_GROUPS
-	VkDeviceGroupSubmitInfo device_group_submit_info = {
-		.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
-		.pNext = NULL,
-		.waitSemaphoreCount = wait_semaphore_count,
-		.pWaitSemaphoreDeviceIndices = wait_device_indices,
-		.commandBufferCount = 1,
-		.pCommandBufferDeviceMasks = &execute_device_mask,
-		.signalSemaphoreCount = signal_semaphore_count,
-		.pSignalSemaphoreDeviceIndices = signal_device_indices,
-	};
-
-	if (qvk.device_count > 1) {
-		submit_info.pNext = &device_group_submit_info;
-	}
-#endif
-
-	_VK(vkQueueSubmit(queue, 1, &submit_info, fence));
-
-#ifdef USE_DEBUG
-	cmd_buf_group_t* groups[] = { &qvk.cmd_buffers_graphics, &qvk.cmd_buffers_transfer };
-	for (int ngroup = 0; ngroup < LENGTH(groups); ngroup++)
-	{
-		cmd_buf_group_t* group = groups[ngroup];
-		for (int i = 0; i < MAX_FRAMES_IN_FLIGHT * group->count_per_frame; i++)
-		{
-			if (group->buffers[i] == cmd_buf)
-			{
-				group->buffer_begin_addrs[i] = NULL;
-				return;
-			}
-		}
-	}
-#endif
+	if (ri_queue_submit(queue, vkpt_ri_device(), &submit) != RI_SUCCESS)
+		Com_Error(ERR_FATAL, "The GPU rejected a command buffer (device lost?)");
 }
 
 void vkpt_submit_command_buffer_simple(
-	VkCommandBuffer cmd_buf,
-	VkQueue queue,
-	bool all_gpus)
+	struct RICmd *cmd_buf,
+	struct RIQueue *queue)
 {
-	vkpt_submit_command_buffer(cmd_buf, queue, all_gpus ? (1 << qvk.device_count) - 1 : 1, 0, NULL, NULL, NULL, 0, NULL, NULL, 0);
+	vkpt_submit_command_buffer(cmd_buf, queue, 0, NULL, 0, NULL);
 }
 
 #if _WIN32

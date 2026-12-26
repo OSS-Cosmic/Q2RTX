@@ -21,6 +21,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #define SHADOWMAP_SIZE 4096
 
+// Fixed-point scales of the accumulators in SunColorBuffer
+#define SUN_COLOR_ACCUMULATOR_FIXED_POINT_SCALE 0x100000
+#define SKY_COLOR_ACCUMULATOR_FIXED_POINT_SCALE 0x100
+
 #define HISTOGRAM_BINS 128
 
 #define EMISSIVE_TRANSFORM_BIAS -0.001
@@ -142,32 +146,21 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // Effects TLAS flags
 #define AS_FLAG_EFFECTS         (1 << 0)
 
-#define RT_PAYLOAD_GEOMETRY      0
-#define RT_PAYLOAD_EFFECTS       1
+// What a non-opaque instance is, for the candidate tests in the ray query loops.
+// Carried in the instance's shader binding table offset.
+// Geometry TLAS:
+#define SBTO_OPAQUE     0
+#define SBTO_MASKED     1
+// Effects TLAS:
+#define SBTO_PARTICLE   1
+#define SBTO_EXPLOSION  2
+#define SBTO_SPRITE     3
+#define SBTO_BEAM       4
 
-#define SBT_RGEN                 0
-#define SBT_RMISS_EMPTY          1
-
-#define SBT_RCHIT_GEOMETRY       2
-#define SBT_RAHIT_MASKED         3
-
-#define SBT_RCHIT_EFFECTS        4
-#define SBT_RAHIT_PARTICLE       5
-#define SBT_RAHIT_EXPLOSION      6
-#define SBT_RAHIT_SPRITE         7
-#define SBT_RINT_BEAM            8
-#define SBT_ENTRIES_PER_PIPELINE 9
-// vkpt_pt_create_pipelines() relies on all 'transparency' SBT entries coming after SBT_FIRST_TRANSPARENCY
-#define SBT_FIRST_TRANSPARENCY SBT_RCHIT_EFFECTS
-
-// SBT indices for geometry and shadow rays
-#define SBTO_OPAQUE     (SBT_RCHIT_GEOMETRY - SBT_RCHIT_GEOMETRY)
-#define SBTO_MASKED     (SBT_RAHIT_MASKED - SBT_RCHIT_GEOMETRY)
-// SBT indices for effect rays
-#define SBTO_PARTICLE   (SBT_RAHIT_PARTICLE - SBT_RCHIT_EFFECTS)
-#define SBTO_EXPLOSION  (SBT_RAHIT_EXPLOSION - SBT_RCHIT_EFFECTS)
-#define SBTO_SPRITE     (SBT_RAHIT_SPRITE - SBT_RCHIT_EFFECTS)
-#define SBTO_BEAM       (SBT_RINT_BEAM - SBT_RCHIT_EFFECTS)
+// The custom index of an instance in the effects TLAS: its SBTO_ value in the
+// low bits, its first primitive above them.
+#define EFFECT_KIND_BITS 3
+#define EFFECT_KIND_MASK ((1 << EFFECT_KIND_BITS) - 1)
 
 #ifndef M_PI
 #define M_PI 3.1415926535897932384626433832795
