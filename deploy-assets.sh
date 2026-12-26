@@ -8,14 +8,18 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-DEFAULT_GAME_DIR="$HOME/.local/share/Steam/steamapps/common/Quake II RTX"
+case "$(uname -s)" in
+  Darwin) STEAM_DIR="$HOME/Library/Application Support/Steam" ;;
+  *)      STEAM_DIR="$HOME/.local/share/Steam" ;;
+esac
+DEFAULT_GAME_DIR="$STEAM_DIR/steamapps/common/Quake II RTX"
 GAME_DIR=""
 MODE="link"   # link | copy
 
 usage() { cat <<'EOF'
 Usage: ./deploy-assets.sh [--game-dir <path>] [--copy]
   --game-dir <path>       Installed Quake II RTX folder (default: $Q2RTX_GAME_DIRECTORY
-                          or ~/.local/share/Steam/steamapps/common/Quake II RTX)
+                          or steamapps/common/Quake II RTX in the Steam folder)
   --copy                  Copy assets instead of symlinking (~1 GB, self-contained)
   -h, --help              Show help
 EOF
@@ -39,7 +43,7 @@ if [[ ! -d "$GAME_DIR/baseq2" ]]; then
 fi
 GAME_DIR_REAL="$(realpath "$GAME_DIR")"   # resolve Steam-library symlinks
 
-is_excluded() { case "$1" in game*.so|shaders.pkz) return 0 ;; *) return 1 ;; esac; }
+is_excluded() { case "$1" in game*.so|game*.dylib|shaders.pkz) return 0 ;; *) return 1 ;; esac; }
 
 mkdir -p "$ROOT/baseq2"
 echo "==> Staging assets from $GAME_DIR_REAL/baseq2  (mode: $MODE)"
@@ -54,7 +58,9 @@ for src in "$GAME_DIR_REAL"/baseq2/*; do
   if [[ "$MODE" == "link" ]]; then
     ln -sfn "$src" "$dest"; echo "    link  $name -> $src"
   else
-    cp -ru "$src" "$ROOT/baseq2/"; echo "    copy  $name"
+    # Only a symlink from an earlier run can be here; copying would write through it.
+    [[ -L "$dest" ]] && rm "$dest"
+    cp -R "$src" "$ROOT/baseq2/"; echo "    copy  $name"
   fi
 done
 echo "==> Done. Launch with: ./q2rtx   (run from the repo root)"

@@ -24,12 +24,14 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include <assert.h>
 #include "conversion.h"
+#include "accel.h"
+#include "ri_host.h"
+#include "ri_pass.h"
+#include "slang/Q2SceneBindings.h"
 
 
-static VkDescriptorPool desc_pool_vertex_buffer;
-static VkPipeline       pipeline_instance_geometry;
-static VkPipeline       pipeline_animate_materials;
-static VkPipelineLayout pipeline_layout_instance_geometry;
+static vkpt_pass_t pass_instance_geometry;
+static vkpt_pass_t pass_animate_materials;
 
 model_vbo_t model_vertex_data[MAX_MODELS];
 static BufferResource_t null_buffer;
@@ -44,10 +46,6 @@ static uint32_t current_primbuf_size = 0;
 #define PRIMBUF_SIZE_MAX (1 << 26)
 #define PRIMBUF_SIZE_DEFAULT (1 << 20)
 
-// Per Vulkan spec, acceleration structure offset must be a multiple of 256
-// https://www.khronos.org/registry/vulkan/specs/1.2-extensions/man/html/VkAccelerationStructureCreateInfoKHR.html
-#define ACCEL_STRUCT_ALIGNMENT 256
-
 void vkpt_init_model_geometry(model_geometry_t* info, uint32_t max_geometries)
 {
 	assert(info->geometry_storage == NULL); // avoid double allocation
@@ -55,16 +53,14 @@ void vkpt_init_model_geometry(model_geometry_t* info, uint32_t max_geometries)
 	if (max_geometries == 0)
 		return;
 
-	size_t size_geometries = max_geometries * sizeof(VkAccelerationStructureGeometryKHR);
-	size_t size_build_ranges = max_geometries * sizeof(VkAccelerationStructureBuildRangeInfoKHR);
+	size_t size_geometries = max_geometries * sizeof(struct RIAccelGeometryDesc);
 	size_t size_prims = max_geometries * sizeof(uint32_t);
 
-	info->geometry_storage = Z_Mallocz(size_geometries + size_build_ranges + size_prims * 2);
+	info->geometry_storage = Z_Mallocz(size_geometries + size_prims * 2);
 
-	info->geometries = (VkAccelerationStructureGeometryKHR*)info->geometry_storage;
-	info->build_ranges = (VkAccelerationStructureBuildRangeInfoKHR*)(info->geometry_storage + size_geometries);
-	info->prim_counts = (uint32_t*)(info->geometry_storage + size_geometries + size_build_ranges);
-	info->prim_offsets = (uint32_t*)(info->geometry_storage + size_geometries + size_build_ranges + size_prims);
+	info->geometries = (struct RIAccelGeometryDesc*)info->geometry_storage;
+	info->prim_counts = (uint32_t*)(info->geometry_storage + size_geometries);
+	info->prim_offsets = (uint32_t*)(info->geometry_storage + size_geometries + size_prims);
 
 	info->max_geometries = max_geometries;
 }
@@ -76,15 +72,10 @@ void vkpt_destroy_model_geometry(model_geometry_t* info)
 
 	Z_Freep((void**)&info->geometry_storage);
 	info->geometries = NULL;
-	info->build_ranges = NULL;
 	info->prim_counts = NULL;
 	info->prim_offsets = NULL;
 
-	if (info->accel)
-	{
-		qvkDestroyAccelerationStructureKHR(qvk.device, info->accel, NULL);
-		info->accel = NULL;
-	}
+	vkpt_accel_destroy(&info->blas);
 }
 
 void vkpt_append_model_geometry(model_geometry_t* info, uint32_t num_prims, uint32_t prim_offset, const char* model_name)
@@ -98,206 +89,91 @@ void vkpt_append_model_geometry(model_geometry_t* info, uint32_t num_prims, uint
 		return;
 	}
 
-	VkAccelerationStructureGeometryKHR geometry = {
-		.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-			.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-			.geometry = {
-				.triangles = {
-					.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
-					.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
-					.vertexStride = sizeof(vec3),
-					.maxVertex = num_prims * 3,
-					.indexType = VK_INDEX_TYPE_NONE_KHR
-				}
-		}
-	};
-
-	VkAccelerationStructureBuildRangeInfoKHR build_range = {
-		.primitiveCount = num_prims
-	};
-
 	uint32_t geom_index = info->num_geometries;
 
-	info->geometries[geom_index] = geometry;
-	info->build_ranges[geom_index] = build_range;
 	info->prim_counts[geom_index] = num_prims;
 	info->prim_offsets[geom_index] = prim_offset;
 
 	++info->num_geometries;
 }
 
-static void suballocate_model_blas_memory(model_geometry_t* info, size_t* vbo_size, const char* model_name)
-{
-	VkAccelerationStructureBuildSizesInfoKHR build_sizes = {
-		.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
-	};
-
-	info->build_sizes = build_sizes;
-
-	if (info->num_geometries == 0)
-		return;
-
-	VkAccelerationStructureBuildGeometryInfoKHR blasBuildinfo = {
-		.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-		.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-		.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-		.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-		.geometryCount = info->num_geometries,
-		.pGeometries = info->geometries
-	};
-
-	qvkGetAccelerationStructureBuildSizesKHR(qvk.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-		&blasBuildinfo, info->prim_counts, &info->build_sizes);
-
-	if (info->build_sizes.buildScratchSize > buf_accel_scratch.size)
-	{
-		Com_WPrintf("Model '%s' requires %lu bytes scratch buffer to build its BLAS, while only %zu are available.\n",
-			model_name, info->build_sizes.buildScratchSize, buf_accel_scratch.size);
-
-		info->num_geometries = 0;
-	}
-	else
-	{
-		*vbo_size = align(*vbo_size, ACCEL_STRUCT_ALIGNMENT);
-
-		info->blas_data_offset = *vbo_size;
-		*vbo_size += info->build_sizes.accelerationStructureSize;
-	}
-}
-
-static void create_model_blas(model_geometry_t* info, VkBuffer buffer, const char* name)
+// Creates the BLAS of a model whose positions start at `first_vertex_offset` of `buffer`.
+static void create_model_blas(model_geometry_t* info, BufferResource_t* buffer, size_t first_vertex_offset, const char* name)
 {
 	if (info->num_geometries == 0)
 		return;
-
-	VkAccelerationStructureCreateInfoKHR blasCreateInfo = {
-		.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-		.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-		.buffer = buffer,
-		.offset = info->blas_data_offset,
-		.size = info->build_sizes.accelerationStructureSize,
-	};
-
-	_VK(qvkCreateAccelerationStructureKHR(qvk.device, &blasCreateInfo, NULL, &info->accel));
-	
-	VkAccelerationStructureDeviceAddressInfoKHR  as_device_address_info = {
-		.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-		.accelerationStructure = info->accel
-	};
-
-	info->blas_device_address = qvkGetAccelerationStructureDeviceAddressKHR(qvk.device, &as_device_address_info);
-
-	if (name)
-		ATTACH_LABEL_VARIABLE_NAME(info->accel, ACCELERATION_STRUCTURE_KHR, name);
-}
-
-static void build_model_blas(VkCommandBuffer cmd_buf, model_geometry_t* info, size_t first_vertex_offset, const BufferResource_t* buffer)
-{
-	if (!info->accel)
-		return;
-
-	assert(buffer->address);
-
-	uint32_t total_prims = 0;
 
 	for (uint32_t index = 0; index < info->num_geometries; index++)
 	{
-		VkAccelerationStructureGeometryKHR* geometry = info->geometries + index;
-
-		geometry->geometry.triangles.vertexData.deviceAddress = buffer->address
-			+ info->prim_offsets[index] * sizeof(prim_positions_t) + first_vertex_offset;
-
-		total_prims += info->prim_counts[index];
+		info->geometries[index] = vkpt_accel_triangles(&buffer->ri,
+			first_vertex_offset + info->prim_offsets[index] * sizeof(prim_positions_t), info->prim_counts[index]);
 	}
 
-	VkAccelerationStructureBuildGeometryInfoKHR blasBuildinfo = {
-		.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-		.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-		.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-		.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-		.geometryCount = info->num_geometries,
-		.pGeometries = info->geometries,
-		.dstAccelerationStructure = info->accel,
-		.scratchData = {
-			.deviceAddress = buf_accel_scratch.address
-		}
-	};
-
-	const VkAccelerationStructureBuildRangeInfoKHR* pBlasBuildRange = info->build_ranges;
-
-	qvkCmdBuildAccelerationStructuresKHR(cmd_buf, 1, &blasBuildinfo, &pBlasBuildRange);
-
-	VkMemoryBarrier barrier = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-		.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
-					   | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-		.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
-	};
-
-	VkPipelineStageFlags blas_dst_stage = qvk.use_ray_query ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
-	vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		blas_dst_stage, 0, 1,
-		&barrier, 0, 0, 0, 0);
+	if (!vkpt_accel_create(&info->blas, RI_ACCEL_STRUCTURE_TYPE_BOTTOM_LEVEL, RI_ACCEL_BUILD_PREFER_FAST_TRACE,
+			info->geometries, info->num_geometries, name))
+		info->num_geometries = 0;
 }
 
-VkResult
+static void build_model_blas(struct RICmd *cmd_buf, model_geometry_t* info)
+{
+	if (vkpt_accel_is_empty(&info->blas))
+		return;
+
+	vkpt_accel_build_blas(cmd_buf, &info->blas, info->geometries, info->num_geometries);
+}
+
+static void upload_barrier(struct RICmd *cmd_buf, BufferResource_t* buffer, uint32_t after, uint32_t after_stages)
+{
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(&buffer->ri, RI_RESOURCE_STATE_COPY_DST, after, RI_STAGE_COPY, after_stages));
+}
+
+// Points element `index` of the scene's primitive buffers at `buffer`. The GPU must be idle.
+static void write_primitive_buffer(uint32_t index, BufferResource_t* buffer, size_t size)
+{
+	vkpt_textures_write_bindless(Q2_BLOCK_PRIMITIVES, index,
+		ri_descriptor_storage_buffer(vkpt_ri_device(), &buffer->ri, 0, size, sizeof(VboPrimitive), false, true));
+}
+
+enum RIResult_e
 vkpt_vertex_buffer_upload_bsp_mesh(bsp_mesh_t* bsp_mesh)
 {
 	assert(bsp_mesh);
 
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	// Destroy the world buffer from the previous map.
 	buffer_destroy(&qvk.buf_world);
 	size_t vbo_size = bsp_mesh->num_primitives * sizeof(VboPrimitive);
 	bsp_mesh->vertex_data_offset = vbo_size;
 	vbo_size += bsp_mesh->num_primitives * sizeof(prim_positions_t);
-	size_t staging_size = vbo_size;
 
-	suballocate_model_blas_memory(&bsp_mesh->geom_opaque,      &vbo_size, "bsp:opaque");
-	suballocate_model_blas_memory(&bsp_mesh->geom_transparent, &vbo_size, "bsp:transparent");
-	suballocate_model_blas_memory(&bsp_mesh->geom_masked,      &vbo_size, "bsp:masked");
-	suballocate_model_blas_memory(&bsp_mesh->geom_sky,         &vbo_size, "bsp:sky");
-	suballocate_model_blas_memory(&bsp_mesh->geom_custom_sky,  &vbo_size, "bsp:custom_sky");
-
-	char name[MAX_QPATH];
-
-	for (int i = 0; i < bsp_mesh->num_models; i++)
-	{
-		bsp_model_t* model = bsp_mesh->models + i;
-
-		Q_snprintf(name, sizeof(name), "bsp:models[%d]", i);
-		
-		suballocate_model_blas_memory(&model->geometry, &vbo_size, name);
-	}
+	enum RIResult_e res = buffer_create(&qvk.buf_world, vbo_size,
+		RI_BUFFER_USAGE_TRANSFER_DST |
+		VKPT_BUFFER_USAGE_STORAGE |
+		RI_BUFFER_USAGE_VERTEX_BUFFER |
+		RI_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPT |
+		RI_BUFFER_USAGE_DEVICE_ADDRESS,
+		RI_MEMORY_DEVICE);
 	
-	VkResult res = buffer_create(&qvk.buf_world, vbo_size,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-		VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	
-	if (res != VK_SUCCESS) return res;
+	if (res != RI_SUCCESS) return res;
 
 	buffer_attach_name(&qvk.buf_world, "qvk.buf_world");
 
 	BufferResource_t staging_buffer;
 
-	res = buffer_create(&staging_buffer, staging_size,
-		VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	res = buffer_create(&staging_buffer, vbo_size,
+		RI_BUFFER_USAGE_TRANSFER_SRC,
+		RI_MEMORY_HOST_UPLOAD);
 
-	if (res != VK_SUCCESS) return res;
+	if (res != RI_SUCCESS) return res;
 
-	create_model_blas(&bsp_mesh->geom_opaque,      qvk.buf_world.buffer, "bsp:opaque");
-	create_model_blas(&bsp_mesh->geom_transparent, qvk.buf_world.buffer, "bsp:transparent");
-	create_model_blas(&bsp_mesh->geom_masked,      qvk.buf_world.buffer, "bsp:masked");
-	create_model_blas(&bsp_mesh->geom_sky,         qvk.buf_world.buffer, "bsp:sky");
-	create_model_blas(&bsp_mesh->geom_custom_sky,  qvk.buf_world.buffer, "bsp:custom_sky");
+	char name[MAX_QPATH];
+
+	create_model_blas(&bsp_mesh->geom_opaque, &qvk.buf_world, bsp_mesh->vertex_data_offset, "bsp:opaque");
+	create_model_blas(&bsp_mesh->geom_transparent, &qvk.buf_world, bsp_mesh->vertex_data_offset, "bsp:transparent");
+	create_model_blas(&bsp_mesh->geom_masked, &qvk.buf_world, bsp_mesh->vertex_data_offset, "bsp:masked");
+	create_model_blas(&bsp_mesh->geom_sky, &qvk.buf_world, bsp_mesh->vertex_data_offset, "bsp:sky");
+	create_model_blas(&bsp_mesh->geom_custom_sky, &qvk.buf_world, bsp_mesh->vertex_data_offset, "bsp:custom_sky");
 
 	for (int i = 0; i < bsp_mesh->num_models; i++)
 	{
@@ -305,7 +181,7 @@ vkpt_vertex_buffer_upload_bsp_mesh(bsp_mesh_t* bsp_mesh)
 
 		Q_snprintf(name, sizeof(name), "bsp:models[%d]", i);
 
-		create_model_blas(&model->geometry, qvk.buf_world.buffer, name);
+		create_model_blas(&model->geometry, &qvk.buf_world, bsp_mesh->vertex_data_offset, name);
 	}
 
 	uint8_t* staging_data = buffer_map(&staging_buffer);
@@ -321,91 +197,59 @@ vkpt_vertex_buffer_upload_bsp_mesh(bsp_mesh_t* bsp_mesh)
 
 	buffer_unmap(&staging_buffer);
 	
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-	VkBufferCopy copyRegion = {
-		.size = staging_buffer.size,
-	};
-	vkCmdCopyBuffer(cmd_buf, staging_buffer.buffer, qvk.buf_world.buffer, 1, &copyRegion);
-	
-	BUFFER_BARRIER(cmd_buf,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-		.buffer = qvk.buf_world.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-	);
+	ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &staging_buffer.ri, 0, &qvk.buf_world.ri, 0, staging_buffer.size);
+	upload_barrier(cmd_buf, &qvk.buf_world, RI_RESOURCE_STATE_ACCEL_BUILD_INPUT | RI_RESOURCE_STATE_STORAGE_READ,
+		RI_STAGE_ACCEL_BUILD | RI_STAGE_COMPUTE);
 
-	build_model_blas(cmd_buf, &bsp_mesh->geom_opaque,      bsp_mesh->vertex_data_offset, &qvk.buf_world);
-	build_model_blas(cmd_buf, &bsp_mesh->geom_transparent, bsp_mesh->vertex_data_offset, &qvk.buf_world);
-	build_model_blas(cmd_buf, &bsp_mesh->geom_masked,      bsp_mesh->vertex_data_offset, &qvk.buf_world);
-	build_model_blas(cmd_buf, &bsp_mesh->geom_sky,         bsp_mesh->vertex_data_offset, &qvk.buf_world);
-	build_model_blas(cmd_buf, &bsp_mesh->geom_custom_sky,  bsp_mesh->vertex_data_offset, &qvk.buf_world);
+	build_model_blas(cmd_buf, &bsp_mesh->geom_opaque);
+	build_model_blas(cmd_buf, &bsp_mesh->geom_transparent);
+	build_model_blas(cmd_buf, &bsp_mesh->geom_masked);
+	build_model_blas(cmd_buf, &bsp_mesh->geom_sky);
+	build_model_blas(cmd_buf, &bsp_mesh->geom_custom_sky);
 
 	bsp_mesh->geom_opaque.instance_mask = AS_FLAG_OPAQUE;
-	bsp_mesh->geom_opaque.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+	bsp_mesh->geom_opaque.instance_flags = RI_ACCEL_INSTANCE_FORCE_OPAQUE;
 	bsp_mesh->geom_opaque.sbt_offset = SBTO_OPAQUE;
 
 	bsp_mesh->geom_transparent.instance_mask = AS_FLAG_TRANSPARENT;
-	bsp_mesh->geom_transparent.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+	bsp_mesh->geom_transparent.instance_flags = RI_ACCEL_INSTANCE_FORCE_OPAQUE;
 	bsp_mesh->geom_transparent.sbt_offset = SBTO_OPAQUE;
 
 	bsp_mesh->geom_masked.instance_mask = AS_FLAG_OPAQUE;
-	bsp_mesh->geom_masked.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR | VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+	bsp_mesh->geom_masked.instance_flags = RI_ACCEL_INSTANCE_FORCE_NON_OPAQUE | RI_ACCEL_INSTANCE_TRIANGLE_CULL_DISABLE;
 	bsp_mesh->geom_masked.sbt_offset = SBTO_MASKED;
 
 	bsp_mesh->geom_sky.instance_mask = AS_FLAG_SKY;
-	bsp_mesh->geom_sky.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+	bsp_mesh->geom_sky.instance_flags = RI_ACCEL_INSTANCE_FORCE_OPAQUE;
 	bsp_mesh->geom_sky.sbt_offset = SBTO_OPAQUE;
 
 	bsp_mesh->geom_custom_sky.instance_mask = AS_FLAG_CUSTOM_SKY;
-	bsp_mesh->geom_custom_sky.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+	bsp_mesh->geom_custom_sky.instance_flags = RI_ACCEL_INSTANCE_FORCE_OPAQUE;
 	bsp_mesh->geom_custom_sky.sbt_offset = SBTO_OPAQUE;
 
 	for (int i = 0; i < bsp_mesh->num_models; i++)
 	{
 		bsp_model_t* model = bsp_mesh->models + i;
-		build_model_blas(cmd_buf, &model->geometry, bsp_mesh->vertex_data_offset, &qvk.buf_world);
+		build_model_blas(cmd_buf, &model->geometry);
 
 		model->geometry.instance_mask = model->transparent ? bsp_mesh->geom_transparent.instance_mask : bsp_mesh->geom_opaque.instance_mask;
 		model->geometry.instance_flags = model->masked ? bsp_mesh->geom_masked.instance_flags : model->transparent ? bsp_mesh->geom_transparent.instance_flags : bsp_mesh->geom_opaque.instance_flags;
 		model->geometry.sbt_offset = model->masked ? bsp_mesh->geom_masked.sbt_offset : bsp_mesh->geom_opaque.sbt_offset;
 	}
 
-	if (qvk.buf_light_stats[0].buffer)
-	{
-		vkCmdFillBuffer(cmd_buf, qvk.buf_light_stats[0].buffer, 0, qvk.buf_light_stats[0].size, 0);
-		vkCmdFillBuffer(cmd_buf, qvk.buf_light_stats[1].buffer, 0, qvk.buf_light_stats[1].size, 0);
-		vkCmdFillBuffer(cmd_buf, qvk.buf_light_stats[2].buffer, 0, qvk.buf_light_stats[2].size, 0);
-	}
+	vkpt_accel_flush_builds(cmd_buf);
 
-	vkpt_submit_command_buffer(cmd_buf, qvk.queue_graphics, (1 << qvk.device_count) - 1, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL);
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
 
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	buffer_destroy(&staging_buffer);
 
+	write_primitive_buffer(VERTEX_BUFFER_WORLD, &qvk.buf_world, bsp_mesh->num_primitives * sizeof(VboPrimitive));
 
-	VkDescriptorBufferInfo buf_info = {
-		.buffer = qvk.buf_world.buffer,
-		.offset = 0,
-		.range = bsp_mesh->num_primitives * sizeof(VboPrimitive),
-	};
-
-	VkWriteDescriptorSet output_buf_write = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = qvk.desc_set_vertex_buffer,
-		.dstBinding = PRIMITIVE_BUFFER_BINDING_IDX,
-		.dstArrayElement = VERTEX_BUFFER_WORLD,
-		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		.descriptorCount = 1,
-		.pBufferInfo = &buf_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 void vkpt_vertex_buffer_cleanup_bsp_mesh(bsp_mesh_t* bsp_mesh)
@@ -424,40 +268,30 @@ void vkpt_vertex_buffer_cleanup_bsp_mesh(bsp_mesh_t* bsp_mesh)
 	}
 }
 
-VkResult
-vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf)
+enum RIResult_e
+vkpt_light_buffer_upload_staging(struct RICmd *cmd_buf)
 {
 	BufferResource_t* staging = qvk.buf_light_staging + qvk.current_frame_index;
 
 	assert(!staging->is_mapped);
 
-	VkBufferCopy copyRegion = {
-		.size = sizeof(LightBuffer),
-	};
-	vkCmdCopyBuffer(cmd_buf, staging->buffer, qvk.buf_light.buffer, 1, &copyRegion);
+	ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &staging->ri, 0, &qvk.buf_light.ri, 0, sizeof(LightBuffer));
+	upload_barrier(cmd_buf, &qvk.buf_light, RI_RESOURCE_STATE_STORAGE_READ, RI_STAGE_COMPUTE);
 
-	int buffer_idx = qvk.frame_counter % 3;
-	if (qvk.buf_light_stats[buffer_idx].buffer)
-	{
-		vkCmdFillBuffer(cmd_buf, qvk.buf_light_stats[buffer_idx].buffer, 0, qvk.buf_light_stats[buffer_idx].size, 0);
-	}
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
-vkpt_iqm_matrix_buffer_upload_staging(VkCommandBuffer cmd_buf)
+enum RIResult_e
+vkpt_iqm_matrix_buffer_upload_staging(struct RICmd *cmd_buf)
 {
 	BufferResource_t* staging = qvk.buf_iqm_matrices_staging + qvk.current_frame_index;
 
 	assert(!staging->is_mapped);
 
-	VkBufferCopy copyRegion = {
-		.size = sizeof(IqmMatrixBuffer),
-	};
-	vkCmdCopyBuffer(cmd_buf, staging->buffer, qvk.buf_iqm_matrices.buffer, 1, &copyRegion);
-	
-	return VK_SUCCESS;
+	ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &staging->ri, 0, &qvk.buf_iqm_matrices.ri, 0, sizeof(IqmMatrixBuffer));
+	upload_barrier(cmd_buf, &qvk.buf_iqm_matrices, RI_RESOURCE_STATE_STORAGE_READ, RI_STAGE_COMPUTE);
+
+	return RI_SUCCESS;
 }
 
 static int local_light_counts[MAX_MAP_CLUSTERS];
@@ -475,14 +309,6 @@ static void copy_bsp_lights(bsp_mesh_t* bsp_mesh, LightBuffer *lbo)
 	// Copy the BSP light lists verbatim
 	memcpy(lbo->light_list_lights, bsp_mesh->cluster_lights, sizeof(uint32_t) * bsp_mesh->cluster_light_offsets[bsp_mesh->num_clusters]);
 	memcpy(lbo->light_list_offsets, bsp_mesh->cluster_light_offsets, sizeof(uint32_t) * (bsp_mesh->num_clusters + 1));
-	// Store the light counts in the light counts history entry for the current frame
-	uint history_index = qvk.frame_counter % LIGHT_COUNT_HISTORY;
-	uint *sample_light_counts = (uint *)buffer_map(qvk.buf_light_counts_history + history_index);
-	for (int c = 0; c < bsp_mesh->num_clusters; c++)
-	{
-		sample_light_counts[c] = bsp_mesh->cluster_light_offsets[c + 1] - bsp_mesh->cluster_light_offsets[c];
-	}
-	buffer_unmap(qvk.buf_light_counts_history + history_index);
 }
 
 static void
@@ -540,10 +366,6 @@ inject_model_lights(bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, ligh
 		return;
 	}
 	
-	// Store the light counts in the light counts history entry for the current frame
-	uint history_index = qvk.frame_counter % LIGHT_COUNT_HISTORY;
-	uint *sample_light_counts = (uint *)buffer_map(qvk.buf_light_counts_history + history_index);
-
 	// Copy the static light lists, and make room in these lists to inject the model lights
 
 	int tail = 0;
@@ -552,19 +374,18 @@ inject_model_lights(bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, ligh
 		int original_size = bsp_mesh->cluster_light_offsets[c + 1] - bsp_mesh->cluster_light_offsets[c];
 
 		dst_list_offsets[c] = tail;
-		memcpy(dst_lists + tail, bsp_mesh->cluster_lights + bsp_mesh->cluster_light_offsets[c], sizeof(uint32_t) * original_size);
-		tail += original_size;
-		
-		assert(tail + cluster_light_counts[c] < MAX_LIGHT_LIST_NODES);
-		
+
+		assert(tail + original_size + cluster_light_counts[c] < MAX_LIGHT_LIST_NODES);
+
+		// The model lights go first: the lists are sorted by strength, which
+		// is not known for these, and their light must not flicker.
 		light_list_tails[c] = tail;
 		tail += cluster_light_counts[c];
 
-		sample_light_counts[c] = original_size + cluster_light_counts[c];
+		memcpy(dst_lists + tail, bsp_mesh->cluster_lights + bsp_mesh->cluster_light_offsets[c], sizeof(uint32_t) * original_size);
+		tail += original_size;
 	}
 	dst_list_offsets[bsp_mesh->num_clusters] = tail;
-
-	buffer_unmap(qvk.buf_light_counts_history + history_index);
 
 	// Write the model light indices into the light lists
 
@@ -641,7 +462,7 @@ copy_light(const light_poly_t* light, float* vblight, const float* sky_radiance)
 
 extern char cluster_debug_mask[VIS_MAX_BYTES];
 
-VkResult
+enum RIResult_e
 vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp_t* bsp, int num_model_lights, light_poly_t* transformed_model_lights, const float* sky_radiance)
 {
 	assert(bsp_mesh);
@@ -760,28 +581,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 	buffer_unmap(staging);
 	lbo = NULL;
 
-	return VK_SUCCESS;
-}
-
-static void write_model_vbo_descriptor(int index, VkBuffer buffer, VkDeviceSize size)
-{
-	VkDescriptorBufferInfo descriptor_buffer_info = {
-		.buffer = buffer,
-		.offset = 0,
-		.range = size,
-	};
-
-	VkWriteDescriptorSet write_descriptor_set = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = qvk.desc_set_vertex_buffer,
-		.dstBinding = 0,
-		.dstArrayElement = VERTEX_BUFFER_FIRST_MODEL + index,
-		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		.descriptorCount = 1,
-		.pBufferInfo = &descriptor_buffer_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &write_descriptor_set, 0, NULL);
+	return RI_SUCCESS;
 }
 
 static void destroy_model_vbo(model_vbo_t* vbo)
@@ -898,7 +698,7 @@ stage_mesh_primitives(uint8_t* staging_data, int* p_write_ptr, float** p_vertex_
 
 void vkpt_vertex_buffer_invalidate_static_model_vbos(int material_index)
 {
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	pbr_material_t* mat = MAT_ForIndex(material_index);
 
@@ -928,14 +728,14 @@ void vkpt_vertex_buffer_invalidate_static_model_vbos(int material_index)
 			// Invalidate and later re-upload the VBO if the material is used
 			if (found)
 			{
-				write_model_vbo_descriptor(i, null_buffer.buffer, null_buffer.size);
+				write_primitive_buffer(VERTEX_BUFFER_FIRST_MODEL + i, &null_buffer, null_buffer.size);
 				destroy_model_vbo(vbo);
 			}
 		}
 	}
 }
 
-VkResult
+enum RIResult_e
 vkpt_vertex_buffer_upload_models()
 {
 	bool any_models_to_upload = false;
@@ -945,9 +745,9 @@ vkpt_vertex_buffer_upload_models()
 		const model_t* model = &r_models[i];
 		model_vbo_t* vbo = model_vertex_data + i;
 
-		if (!model->meshes && vbo->buffer.buffer) {
+		if (!model->meshes && !ri_buffer_is_empty(&vbo->buffer.ri)) {
 			// model unloaded, destroy the VBO
-			write_model_vbo_descriptor(i, null_buffer.buffer, null_buffer.size);
+			write_primitive_buffer(VERTEX_BUFFER_FIRST_MODEL + i, &null_buffer, null_buffer.size);
 			destroy_model_vbo(vbo);
 			//Com_Printf("Unloaded model[%d]\n", i);
 			continue;
@@ -958,7 +758,7 @@ vkpt_vertex_buffer_upload_models()
 			continue;
 		}
 
-		if (model->registration_sequence <= vbo->registration_sequence && vbo->buffer.buffer) {
+		if (model->registration_sequence <= vbo->registration_sequence && !ri_buffer_is_empty(&vbo->buffer.ri)) {
 			// VBO is valid, nothing to do
 			continue;
 		}
@@ -1035,35 +835,27 @@ vkpt_vertex_buffer_upload_models()
 		vbo->vertex_data_offset = 0;
 
 		size_t vbo_size = vbo->total_tris * sizeof(VboPrimitive);
-		size_t staging_size = vbo_size;
 		
 		if (model_is_static)
 		{
 			vbo->vertex_data_offset = vbo_size;
 			vbo_size += vbo->total_tris * sizeof(vec3) * 3;
-			staging_size = vbo_size;
-
-			suballocate_model_blas_memory(&vbo->geom_opaque, &vbo_size, model->name);
-			suballocate_model_blas_memory(&vbo->geom_masked, &vbo_size, model->name);
-			suballocate_model_blas_memory(&vbo->geom_transparent, &vbo_size, model->name);
 		}
 
-		const VkBufferUsageFlags accel_usage = 
-			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		const uint32_t accel_usage = 
+			RI_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPT |
+			RI_BUFFER_USAGE_DEVICE_ADDRESS;
 
 		buffer_create(&vbo->buffer, vbo_size, 
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+			RI_BUFFER_USAGE_TRANSFER_DST |
+			VKPT_BUFFER_USAGE_STORAGE |
+			RI_BUFFER_USAGE_VERTEX_BUFFER |
 			(model_is_static ? accel_usage : 0),
-			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			RI_MEMORY_DEVICE);
 		
-		buffer_create(&vbo->staging_buffer, staging_size,
-			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-			VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		buffer_create(&vbo->staging_buffer, vbo_size,
+			RI_BUFFER_USAGE_TRANSFER_SRC,
+			RI_MEMORY_HOST_UPLOAD);
 
 		buffer_attach_name(&vbo->buffer, model->name);
 
@@ -1072,13 +864,13 @@ vkpt_vertex_buffer_upload_models()
 			char name[MAX_QPATH + 16];
 
 			Q_snprintf(name, sizeof(name), "%s:opaque", model->name);
-			create_model_blas(&vbo->geom_opaque, vbo->buffer.buffer, name);
+			create_model_blas(&vbo->geom_opaque, &vbo->buffer, vbo->vertex_data_offset, name);
 
 			Q_snprintf(name, sizeof(name), "%s:masked", model->name);
-			create_model_blas(&vbo->geom_masked, vbo->buffer.buffer, name);
+			create_model_blas(&vbo->geom_masked, &vbo->buffer, vbo->vertex_data_offset, name);
 
 			Q_snprintf(name, sizeof(name), "%s:transparent", model->name);
-			create_model_blas(&vbo->geom_transparent, vbo->buffer.buffer, name);
+			create_model_blas(&vbo->geom_transparent, &vbo->buffer, vbo->vertex_data_offset, name);
 		}
 
 		uint8_t* staging_data = buffer_map(&vbo->staging_buffer);
@@ -1103,68 +895,58 @@ vkpt_vertex_buffer_upload_models()
 
 	if (any_models_to_upload)
 	{
-		VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
 		for (int i = 0; i < MAX_MODELS; i++)
 		{
 			model_vbo_t* vbo = model_vertex_data + i;
 
-			if (vbo->staging_buffer.buffer)
+			if (!ri_buffer_is_empty(&vbo->staging_buffer.ri))
 			{
-				VkBufferCopy copyRegion = {
-					.size = vbo->staging_buffer.size
-				};
+				ri_cmd_copy_buffer(cmd_buf, vkpt_ri_device(), &vbo->staging_buffer.ri, 0, &vbo->buffer.ri, 0, vbo->staging_buffer.size);
+				upload_barrier(cmd_buf, &vbo->buffer, RI_RESOURCE_STATE_ACCEL_BUILD_INPUT | RI_RESOURCE_STATE_STORAGE_READ,
+					RI_STAGE_ACCEL_BUILD | RI_STAGE_COMPUTE);
 
-				vkCmdCopyBuffer(cmd_buf, vbo->staging_buffer.buffer, vbo->buffer.buffer, 1, &copyRegion);
-
-				if (vbo->is_static)
-				{
-					BUFFER_BARRIER(cmd_buf,
-						.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-						.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-						.buffer = vbo->buffer.buffer,
-						.offset = 0,
-						.size = VK_WHOLE_SIZE);
-				}
-
-				build_model_blas(cmd_buf, &vbo->geom_opaque, vbo->vertex_data_offset, &vbo->buffer);
-				build_model_blas(cmd_buf, &vbo->geom_transparent, vbo->vertex_data_offset, &vbo->buffer);
-				build_model_blas(cmd_buf, &vbo->geom_masked, vbo->vertex_data_offset, &vbo->buffer);
+				build_model_blas(cmd_buf, &vbo->geom_opaque);
+				build_model_blas(cmd_buf, &vbo->geom_transparent);
+				build_model_blas(cmd_buf, &vbo->geom_masked);
 
 				vbo->geom_opaque.instance_mask = AS_FLAG_OPAQUE;
-				vbo->geom_opaque.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+				vbo->geom_opaque.instance_flags = RI_ACCEL_INSTANCE_FORCE_OPAQUE;
 				vbo->geom_opaque.sbt_offset = SBTO_OPAQUE;
 
 				vbo->geom_transparent.instance_mask = AS_FLAG_TRANSPARENT;
-				vbo->geom_transparent.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+				vbo->geom_transparent.instance_flags = RI_ACCEL_INSTANCE_FORCE_OPAQUE;
 				vbo->geom_transparent.sbt_offset = SBTO_OPAQUE;
 
 				vbo->geom_masked.instance_mask = AS_FLAG_OPAQUE;
-				vbo->geom_masked.instance_flags = VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR | VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+				vbo->geom_masked.instance_flags = RI_ACCEL_INSTANCE_FORCE_NON_OPAQUE | RI_ACCEL_INSTANCE_TRIANGLE_CULL_DISABLE;
 				vbo->geom_masked.sbt_offset = SBTO_MASKED;
 
 			}
 		}
 
-		vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-		vkQueueWaitIdle(qvk.queue_graphics);
+		vkpt_accel_flush_builds(cmd_buf);
+
+		vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
+		ri_queue_wait_idle(qvk.queue_graphics, vkpt_ri_device());
 
 		for (int i = 0; i < MAX_MODELS; i++)
 		{
 			model_vbo_t* vbo = model_vertex_data + i;
 
-			if (vbo->staging_buffer.buffer)
+			if (!ri_buffer_is_empty(&vbo->staging_buffer.ri))
 			{
 				buffer_destroy(&vbo->staging_buffer);
 
-				// Just uploaded - create the descriptor, but after vkQueueWaitIdle:
+				// Just uploaded - create the descriptor, but only once the GPU is idle:
 				// otherwise, the descriptor set might be still in use by in-flight shaders.
-				write_model_vbo_descriptor(i, vbo->buffer.buffer, vbo->buffer.size);
+				write_primitive_buffer(VERTEX_BUFFER_FIRST_MODEL + i, &vbo->buffer, vbo->total_tris * sizeof(VboPrimitive));
 			}
 		}
 	}
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 void create_primbuf(void)
@@ -1172,36 +954,16 @@ void create_primbuf(void)
 	int primbuf_size = Cvar_ClampInteger(cvar_pt_primbuf, PRIMBUF_SIZE_MIN, PRIMBUF_SIZE_MAX);
 
 	buffer_create(&qvk.buf_primitive_instanced, sizeof(VboPrimitive) * primbuf_size,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE | RI_BUFFER_USAGE_VERTEX_BUFFER | RI_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPT | RI_BUFFER_USAGE_DEVICE_ADDRESS,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_primitive_instanced, "instanced primitive");
 
 	buffer_create(&qvk.buf_positions_instanced, sizeof(prim_positions_t) * primbuf_size,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE | RI_BUFFER_USAGE_VERTEX_BUFFER | RI_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPT | RI_BUFFER_USAGE_DEVICE_ADDRESS,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_positions_instanced, "instanced position");
 
-	VkDescriptorBufferInfo buf_info = { 0 };
-
-	VkWriteDescriptorSet output_buf_write = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = qvk.desc_set_vertex_buffer,
-		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		.descriptorCount = 1,
-		.pBufferInfo = &buf_info,
-	};
-	
-	output_buf_write.dstBinding = PRIMITIVE_BUFFER_BINDING_IDX;
-	output_buf_write.dstArrayElement = VERTEX_BUFFER_INSTANCED;
-	buf_info.buffer = qvk.buf_primitive_instanced.buffer;
-	buf_info.range = qvk.buf_primitive_instanced.size;
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	output_buf_write.dstBinding = POSITION_BUFFER_BINDING_IDX;
-	output_buf_write.dstArrayElement = 0;
-	buf_info.buffer = qvk.buf_positions_instanced.buffer;
-	buf_info.range = qvk.buf_positions_instanced.size;
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
+	write_primitive_buffer(VERTEX_BUFFER_INSTANCED, &qvk.buf_primitive_instanced, qvk.buf_primitive_instanced.size);
 
 	current_primbuf_size = primbuf_size;
 }
@@ -1217,7 +979,7 @@ void vkpt_vertex_buffer_ensure_primbuf_size(uint32_t prim_count)
 	if (prim_count <= current_primbuf_size)
 		return;
 	
-	vkDeviceWaitIdle(qvk.device);
+	vkpt_ri_wait_idle();
 
 	destroy_primbuf();
 
@@ -1229,112 +991,41 @@ void vkpt_vertex_buffer_ensure_primbuf_size(uint32_t prim_count)
 	create_primbuf();
 }
 
-VkResult
+enum RIResult_e
 vkpt_vertex_buffer_create()
 {
 	char primbuf_initial_value[16];
 	Q_snprintf(primbuf_initial_value, sizeof(primbuf_initial_value), "%d", PRIMBUF_SIZE_DEFAULT);
 	cvar_pt_primbuf = Cvar_Get("pt_primbuf", primbuf_initial_value, CVAR_ARCHIVE);
 
-	VkDescriptorSetLayoutBinding vbo_layout_bindings[] = {
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = VERTEX_BUFFER_FIRST_MODEL + MAX_MODELS,
-			.binding = PRIMITIVE_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 1,
-			.binding = POSITION_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 1,
-			.binding = LIGHT_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = LIGHT_COUNT_HISTORY,
-			.binding = LIGHT_COUNTS_HISTORY_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 1,
-			.binding = IQM_MATRIX_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 1,
-			.binding = READBACK_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 1,
-			.binding = TONE_MAPPING_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 1,
-			.binding = SUN_COLOR_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.descriptorCount = 1,
-			.binding = SUN_COLOR_UBO_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = 3,
-			.binding = LIGHT_STATS_BUFFER_BINDING_IDX,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		}
-	};
-
-	VkDescriptorSetLayoutCreateInfo layout_info = {
-		.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = LENGTH(vbo_layout_bindings),
-		.pBindings    = vbo_layout_bindings,
-	};
-
-	_VK(vkCreateDescriptorSetLayout(qvk.device, &layout_info, NULL, &qvk.desc_set_layout_vertex_buffer));
-	
 	buffer_create(&qvk.buf_light, sizeof(LightBuffer),
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_light, "light");
 
 	for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
 	{
 		buffer_create(qvk.buf_light_staging + frame, sizeof(LightBuffer),
-			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			RI_BUFFER_USAGE_TRANSFER_SRC,
+			RI_MEMORY_HOST_UPLOAD);
 		buffer_attach_name(qvk.buf_light_staging + frame, va("light staging %d", frame));
 	}
 
 	buffer_create(&qvk.buf_readback, sizeof(ReadbackBuffer),
-		VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_SRC | VKPT_BUFFER_USAGE_STORAGE,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_readback, "readback");
 
 	buffer_create(&qvk.buf_iqm_matrices, sizeof(IqmMatrixBuffer),
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_iqm_matrices, "iqm matrices");
 
 	for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
 	{
 		buffer_create(qvk.buf_iqm_matrices_staging + frame, sizeof(IqmMatrixBuffer),
-			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			RI_BUFFER_USAGE_TRANSFER_SRC,
+			RI_MEMORY_HOST_UPLOAD);
 		buffer_attach_name(qvk.buf_iqm_matrices_staging + frame, va("iqm matrices staging %d", frame));
 	}
 
@@ -1342,98 +1033,27 @@ vkpt_vertex_buffer_create()
 	qvk.iqm_matrices_prev = Z_Mallocz(sizeof(IqmMatrixBuffer));
 
 	buffer_create(&qvk.buf_tonemap, sizeof(ToneMappingBuffer),
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_tonemap, "tonemap");
 
 	buffer_create(&qvk.buf_sun_color, sizeof(SunColorBuffer),
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		RI_BUFFER_USAGE_TRANSFER_DST | VKPT_BUFFER_USAGE_STORAGE | RI_BUFFER_USAGE_CONSTANT_BUFFER,
+		RI_MEMORY_DEVICE);
 	buffer_attach_name(&qvk.buf_sun_color, "sun color");
 
 	for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
 	{
 		buffer_create(qvk.buf_readback_staging + frame, sizeof(ReadbackBuffer),
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			RI_BUFFER_USAGE_TRANSFER_DST,
+			RI_MEMORY_HOST_READBACK);
 		buffer_attach_name(qvk.buf_readback_staging + frame, va("readback staging %d", frame));
 	}
 
-	buffer_create(&null_buffer, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	buffer_create(&null_buffer, sizeof(VboPrimitive), VKPT_BUFFER_USAGE_STORAGE, RI_MEMORY_DEVICE);
 	buffer_attach_name(&null_buffer, "null");
 
-	VkDescriptorPoolSize pool_sizes[] = {
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, LENGTH(vbo_layout_bindings) + MAX_MODELS + 128 },
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-	};
-
-	VkDescriptorPoolCreateInfo pool_info = {
-		.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.poolSizeCount = LENGTH(pool_sizes),
-		.pPoolSizes    = pool_sizes,
-		.maxSets       = 2,
-	};
-
-	_VK(vkCreateDescriptorPool(qvk.device, &pool_info, NULL, &desc_pool_vertex_buffer));
-
-	VkDescriptorSetAllocateInfo descriptor_set_alloc_info = {
-		.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-		.descriptorPool     = desc_pool_vertex_buffer,
-		.descriptorSetCount = 1,
-		.pSetLayouts        = &qvk.desc_set_layout_vertex_buffer,
-	};
-
-	_VK(vkAllocateDescriptorSets(qvk.device, &descriptor_set_alloc_info, &qvk.desc_set_vertex_buffer));
-
-	VkDescriptorBufferInfo buf_info = {
-		.buffer = null_buffer.buffer,
-		.offset = 0,
-		.range  = null_buffer.size,
-	};
-
-	VkWriteDescriptorSet output_buf_write = {
-		.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet          = qvk.desc_set_vertex_buffer,
-		.dstBinding      = PRIMITIVE_BUFFER_BINDING_IDX,
-		.dstArrayElement = VERTEX_BUFFER_WORLD,
-		.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		.descriptorCount = 1,
-		.pBufferInfo     = &buf_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-	
-	output_buf_write.dstBinding = LIGHT_BUFFER_BINDING_IDX;
-	output_buf_write.dstArrayElement = 0;
-	buf_info.buffer = qvk.buf_light.buffer;
-	buf_info.range = sizeof(LightBuffer);
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	output_buf_write.dstBinding = IQM_MATRIX_BUFFER_BINDING_IDX;
-	buf_info.buffer = qvk.buf_iqm_matrices.buffer;
-	buf_info.range = sizeof(IqmMatrixBuffer);
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	output_buf_write.dstBinding = READBACK_BUFFER_BINDING_IDX;
-	buf_info.buffer = qvk.buf_readback.buffer;
-	buf_info.range = sizeof(ReadbackBuffer);
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	output_buf_write.dstBinding = TONE_MAPPING_BUFFER_BINDING_IDX;
-	buf_info.buffer = qvk.buf_tonemap.buffer;
-	buf_info.range = sizeof(ToneMappingBuffer);
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	output_buf_write.dstBinding = SUN_COLOR_BUFFER_BINDING_IDX;
-	buf_info.buffer = qvk.buf_sun_color.buffer;
-	buf_info.range = sizeof(SunColorBuffer);
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	output_buf_write.dstBinding = SUN_COLOR_UBO_BINDING_IDX;
-	output_buf_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	buf_info.buffer = qvk.buf_sun_color.buffer;
-	buf_info.range = sizeof(SunColorBuffer);
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
+	write_primitive_buffer(VERTEX_BUFFER_WORLD, &null_buffer, null_buffer.size);
 
 	create_primbuf();
 	
@@ -1441,36 +1061,31 @@ vkpt_vertex_buffer_create()
 
 	for (int i = 0; i < MAX_MODELS; i++)
 	{
-		write_model_vbo_descriptor(i, null_buffer.buffer, null_buffer.size);
+		write_primitive_buffer(VERTEX_BUFFER_FIRST_MODEL + i, &null_buffer, null_buffer.size);
 	}
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_readback(ReadbackBuffer* dst)
 {
 	BufferResource_t* buffer = &qvk.buf_readback_staging[qvk.current_frame_index];
 	void* mapped = buffer_map(buffer);
 
 	if (mapped == NULL)
-		return VK_ERROR_MEMORY_MAP_FAILED;
+		return RI_FAIL;
 
 	memcpy(dst, mapped, sizeof(ReadbackBuffer));
 
 	buffer_unmap(buffer);
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_vertex_buffer_destroy()
 {
-	vkDestroyDescriptorPool(qvk.device, desc_pool_vertex_buffer, NULL);
-	vkDestroyDescriptorSetLayout(qvk.device, qvk.desc_set_layout_vertex_buffer, NULL);
-	desc_pool_vertex_buffer = VK_NULL_HANDLE;
-	qvk.desc_set_layout_vertex_buffer = VK_NULL_HANDLE;
-
 	destroy_primbuf();
 
 	for (int model = 0; model < MAX_MODELS; model++)
@@ -1497,171 +1112,42 @@ vkpt_vertex_buffer_destroy()
 	Z_Freep((void**)&qvk.iqm_matrices_shadow);
 	Z_Freep((void**)&qvk.iqm_matrices_prev);
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult vkpt_light_buffers_create(bsp_mesh_t *bsp_mesh)
-{
-	vkpt_light_buffers_destroy();
-
-	// Light statistics: 2 uints (shadowed, unshadowed) per light per surface orientation (6) per cluster.
-	uint32_t num_stats = bsp_mesh->num_clusters * bsp_mesh->num_light_polys * 6 * 2;
-
-	// Handle rare cases when the map has zero lights
-	if (num_stats == 0)
-		num_stats = 1;
-
-	for (int frame = 0; frame < NUM_LIGHT_STATS_BUFFERS; frame++)
-	{
-		buffer_create(qvk.buf_light_stats + frame, sizeof(uint32_t) * num_stats,
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-		buffer_attach_name(qvk.buf_light_stats + frame, va("light stats %d", frame));
-	}
-
-	assert(NUM_LIGHT_STATS_BUFFERS == 3);
-
-	VkDescriptorBufferInfo light_stats_buf_info[] = { {
-			.buffer = qvk.buf_light_stats[0].buffer,
-			.offset = 0,
-			.range = qvk.buf_light_stats[0].size,
-		}, {
-			.buffer = qvk.buf_light_stats[1].buffer,
-			.offset = 0,
-			.range = qvk.buf_light_stats[1].size,
-		}, {
-			.buffer = qvk.buf_light_stats[2].buffer,
-			.offset = 0,
-			.range = qvk.buf_light_stats[2].size,
-		} };
-
-	VkWriteDescriptorSet output_buf_write = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = qvk.desc_set_vertex_buffer,
-		.dstBinding = LIGHT_STATS_BUFFER_BINDING_IDX,
-		.dstArrayElement = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		.descriptorCount = LENGTH(light_stats_buf_info),
-		.pBufferInfo = light_stats_buf_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	// Set up buffers for light counts history
-	VkDescriptorBufferInfo light_counts_buf_info[LIGHT_COUNT_HISTORY];
-	for (int h = 0; h < LIGHT_COUNT_HISTORY; h++)
-	{
-		buffer_create(qvk.buf_light_counts_history + h, sizeof(uint32_t) * bsp_mesh->num_clusters,
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-		buffer_attach_name(qvk.buf_light_counts_history + h, va("light counts history %d", h));
-
-		light_counts_buf_info[h].buffer = qvk.buf_light_counts_history[h].buffer;
-		light_counts_buf_info[h].offset = 0;
-		light_counts_buf_info[h].range = qvk.buf_light_counts_history[h].size;
-	}
-
-	output_buf_write.dstBinding = LIGHT_COUNTS_HISTORY_BUFFER_BINDING_IDX;
-	output_buf_write.descriptorCount = LENGTH(light_counts_buf_info);
-	output_buf_write.pBufferInfo = light_counts_buf_info;
-
-	vkUpdateDescriptorSets(qvk.device, 1, &output_buf_write, 0, NULL);
-
-	return VK_SUCCESS;
-}
-
-VkResult vkpt_light_buffers_destroy()
-{
-	for (int frame = 0; frame < NUM_LIGHT_STATS_BUFFERS; frame++)
-	{
-		buffer_destroy(qvk.buf_light_stats + frame);
-	}
-
-	for (int h = 0; h < LIGHT_COUNT_HISTORY; h++)
-	{
-		buffer_destroy(qvk.buf_light_counts_history + h);
-	}
-
-	return VK_SUCCESS;
-}
-
-VkResult
+enum RIResult_e
 vkpt_vertex_buffer_create_pipelines()
 {
-	assert(!pipeline_instance_geometry);
-	assert(!pipeline_animate_materials);
-	assert(!pipeline_layout_instance_geometry);
-
-	assert(qvk.desc_set_layout_ubo);
-	assert(qvk.desc_set_layout_vertex_buffer); 
-
-	VkDescriptorSetLayout desc_set_layouts[] = {
-		qvk.desc_set_layout_ubo,
-		qvk.desc_set_layout_vertex_buffer
-	};
-
-	CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_instance_geometry, 
-		.setLayoutCount = LENGTH(desc_set_layouts),
-		.pSetLayouts    = desc_set_layouts,
-	);
-
-	VkComputePipelineCreateInfo compute_pipeline_info[] = {
-		{
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_INSTANCE_GEOMETRY_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_instance_geometry
-		},
-		{
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_ANIMATE_MATERIALS_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_instance_geometry
-		},
-	};
-
-	VkPipeline pipelines[2];
-	_VK(vkCreateComputePipelines(qvk.device, 0, LENGTH(compute_pipeline_info), compute_pipeline_info, 0, pipelines));
-
-	pipeline_instance_geometry = pipelines[0];
-	pipeline_animate_materials = pipelines[1];
-
-	return VK_SUCCESS;
+	vkpt_pass_load(&pass_instance_geometry, "instanceGeometry");
+	vkpt_pass_load(&pass_animate_materials, "animateMaterials");
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_vertex_buffer_destroy_pipelines()
 {
-	assert(pipeline_instance_geometry);
-	assert(pipeline_animate_materials);
-	assert(pipeline_layout_instance_geometry);
-
-	vkDestroyPipeline(qvk.device, pipeline_instance_geometry, NULL);
-	vkDestroyPipeline(qvk.device, pipeline_animate_materials, NULL);
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_instance_geometry, NULL);
-
-	pipeline_instance_geometry = VK_NULL_HANDLE;
-	pipeline_animate_materials = VK_NULL_HANDLE;
-	pipeline_layout_instance_geometry = VK_NULL_HANDLE;
-
-	return VK_SUCCESS;
+	vkpt_pass_unload(&pass_instance_geometry);
+	vkpt_pass_unload(&pass_animate_materials);
+	return RI_SUCCESS;
 }
 
-VkResult
-vkpt_instance_geometry(VkCommandBuffer cmd_buf, uint32_t num_instances, bool update_world_animations)
+enum RIResult_e
+vkpt_instance_geometry(struct RICmd *cmd_buf, uint32_t num_instances, bool update_world_animations)
 {
-	VkDescriptorSet desc_sets[] = {
-		qvk.desc_set_ubo,
-		qvk.desc_set_vertex_buffer
-	};
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_instance_geometry);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_instance_geometry, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+	if (num_instances != 0)
+	{
+		const struct RIProgramDescriptorBinding own[] = {
+			ri_program_binding("gPrimitivesOut", vkpt_structured_buffer(&qvk.buf_primitive_instanced, sizeof(VboPrimitive))),
+			ri_program_binding("gPositionsOut", vkpt_structured_buffer(&qvk.buf_positions_instanced, sizeof(float))),
+			ri_program_binding("gIqmMatrices", vkpt_structured_buffer(&qvk.buf_iqm_matrices, 4 * sizeof(float))),
+		};
 
-	vkCmdDispatch(cmd_buf, num_instances, 1, 1);
+		vkpt_pass_bind(&pass_instance_geometry, cmd_buf, own, LENGTH(own));
+		vkpt_pass_dispatch(cmd_buf, num_instances, 1, 1);
+	}
 
 	if (update_world_animations)
 	{
-		vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_animate_materials);
-
 		const bsp_mesh_t* wm = &vkpt_refdef.bsp_mesh_world;
 		uint32_t num_static_primitives = 0;
 		if (wm->geom_opaque.prim_counts)      num_static_primitives += wm->geom_opaque.prim_counts[0];
@@ -1670,31 +1156,21 @@ vkpt_instance_geometry(VkCommandBuffer cmd_buf, uint32_t num_instances, bool upd
 
 		if (num_static_primitives != 0)
 		{
-			uint num_groups = (num_static_primitives + 255) / 256;
-			vkCmdDispatch(cmd_buf, num_groups, 1, 1);
+			const struct RIProgramDescriptorBinding own[] = {
+				ri_program_binding("gWorldPrimitives", ri_descriptor_storage_buffer(vkpt_ri_device(), &qvk.buf_world.ri, 0,
+					wm->num_primitives * sizeof(VboPrimitive), sizeof(VboPrimitive), false, true)),
+			};
+
+			vkpt_pass_bind(&pass_animate_materials, cmd_buf, own, LENGTH(own));
+			vkpt_pass_dispatch(cmd_buf, (num_static_primitives + 255) / 256, 1, 1);
 		}
 	}
 
-	VkBufferMemoryBarrier barrier = {
-		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-		.buffer              = qvk.buf_primitive_instanced.buffer,
-		.size                = qvk.buf_primitive_instanced.size,
-		.srcQueueFamilyIndex = qvk.queue_idx_graphics,
-		.dstQueueFamilyIndex = qvk.queue_idx_graphics
-	};
+	// The positions become acceleration structures next.
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(&qvk.buf_positions_instanced.ri, RI_RESOURCE_STATE_UNORDERED_ACCESS,
+		RI_RESOURCE_STATE_ACCEL_BUILD_INPUT | RI_RESOURCE_STATE_VERTEX_BUFFER, RI_STAGE_COMPUTE, RI_STAGE_ACCEL_BUILD | RI_STAGE_VERTEX));
 
-	vkCmdPipelineBarrier(
-			cmd_buf,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			0,
-			0, NULL,
-			1, &barrier,
-			0, NULL);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 bool vkpt_model_is_static(const model_t* model)

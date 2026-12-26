@@ -18,6 +18,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "physical_sky.h"
 #include "precomputed_sky.h"
+#include "ri_host.h"
+#include "ri_pass.h"
+#include "slang/Q2SceneBindings.h"
 #include "system/system.h"
 #include "../../client/client.h"
 #include <time.h>
@@ -25,20 +28,18 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include <SDL2/SDL_joystick.h>
 #include <SDL2/SDL_gamecontroller.h>
 
-static VkImage          img_envmap = 0;
-static VkImageView      imv_envmap = 0;
-static VkDeviceMemory   mem_envmap = 0;
+static struct RITexture     tex_physical_sky;
+static struct RITextureView view_physical_sky;         // cube
+static struct RITextureView view_physical_sky_storage; // its faces
 
-static VkPipeline       pipeline_physical_sky;
-static VkPipeline       pipeline_physical_sky_space;
-static VkPipelineLayout pipeline_layout_physical_sky;
-static VkPipeline       pipeline_resolve;
-static VkPipelineLayout pipeline_layout_resolve;
+static vkpt_pass_t pass_physical_sky;
+static vkpt_pass_t pass_physical_sky_space;
+static vkpt_pass_t pass_resolve;
 
 static int width  = 1024, 
            height = 1024;
 
-static int skyNeedsUpdate = VK_TRUE;
+static bool skyNeedsUpdate = true;
 
 cvar_t *sun_color[3];
 cvar_t *sun_elevation;
@@ -106,146 +107,57 @@ static int active_sun_preset(void)
 	return sun_preset->integer;
 }
 
-static void change_image_layouts(VkImage image, const VkImageSubresourceRange* subresource_range);
-
 static void
 destroyEnvTexture(void)
 {
-    if (imv_envmap != VK_NULL_HANDLE) {
-        vkDestroyImageView(qvk.device, imv_envmap, NULL);
-        imv_envmap = NULL;
-    }
-    if (img_envmap != VK_NULL_HANDLE) {
-        vkDestroyImage(qvk.device, img_envmap, NULL);
-        img_envmap = NULL;
-    }
-	if (mem_envmap != VK_NULL_HANDLE) {
-		vkFreeMemory(qvk.device, mem_envmap, NULL);
-		mem_envmap = VK_NULL_HANDLE;
-	}
+	struct RIDevice *dev = vkpt_ri_device();
+
+	ri_texture_view_dispose(&view_physical_sky, dev);
+	ri_texture_view_dispose(&view_physical_sky_storage, dev);
+	ri_texture_dispose(&tex_physical_sky, dev);
+	memset(&view_physical_sky, 0, sizeof(view_physical_sky));
+	memset(&view_physical_sky_storage, 0, sizeof(view_physical_sky_storage));
+	memset(&tex_physical_sky, 0, sizeof(tex_physical_sky));
 }
 
-static VkResult
+static enum RIResult_e
 initializeEnvTexture(int width, int height)
 {
-    vkDeviceWaitIdle(qvk.device);
-    destroyEnvTexture();
+	struct RIDevice *dev = vkpt_ri_device();
 
-    const int num_images = 6;
+	vkpt_ri_wait_idle();
+	destroyEnvTexture();
 
-    // cube image
+	const struct RITextureDesc desc = {
+		.type = RI_TEXTURE_2D, .format = RI_FORMAT_RGBA16_SFLOAT,
+		.width = width, .height = height, .depth = 1, .mipNum = 1, .layerNum = 6,
+		.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_SHADER_RESOURCE_STORAGE,
+		.flags = RI_TEXTURE_FLAG_CUBE_COMPATIBLE,
+	};
+	tex_physical_sky = ri_texture_create(dev, &desc, 0);
+	if (ri_texture_is_empty(&tex_physical_sky))
+		return RI_FAIL;
+	ri_texture_set_debug_object_name(&tex_physical_sky, dev, "physical sky");
 
-    VkImageCreateInfo img_info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .extent = {
-            .width = width,
-            .height = height,
-            .depth = 1,
-        },
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
-        .mipLevels = 1,
-        .arrayLayers = num_images,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_STORAGE_BIT
-                               | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                               | VK_IMAGE_USAGE_SAMPLED_BIT,
-        .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = qvk.queue_idx_graphics,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    };
+	struct RITextureViewDesc view = {
+		.viewType = RI_VIEWTYPE_SHADER_RESOURCE_CUBE, .format = desc.format, .mipNum = 1, .layerNum = 6,
+	};
+	view_physical_sky = ri_texture_view_create(dev, &tex_physical_sky, &view, 0);
+	view.viewType = RI_VIEWTYPE_SHADER_RESOURCE_STORAGE_2D_ARRAY;
+	view_physical_sky_storage = ri_texture_view_create(dev, &tex_physical_sky, &view, 0);
 
-    _VK(vkCreateImage(qvk.device, &img_info, NULL, &img_envmap));
-    ATTACH_LABEL_VARIABLE(img_envmap, IMAGE);
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(&tex_physical_sky,
+		RI_RESOURCE_STATE_UNDEFINED, RI_RESOURCE_STATE_GENERAL, 0, 0));
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
 
-    VkMemoryRequirements mem_req;
-    vkGetImageMemoryRequirements(qvk.device, img_envmap, &mem_req);
-    //assert(mem_req.size >= (img_size * num_images));
+	vkpt_textures_write_bindless(Q2_BLOCK_PHYSICAL_SKY, 0,
+		ri_descriptor_sampled_image(dev, &view_physical_sky, RI_RESOURCE_STATE_GENERAL));
 
-	_VK(allocate_gpu_memory(mem_req, &mem_envmap));
-
-    _VK(vkBindImageMemory(qvk.device, img_envmap, mem_envmap, 0));
-
-    const VkImageSubresourceRange subresource_range = {
-        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = num_images,
-    };
-
-    change_image_layouts(img_envmap, &subresource_range);
-
-    // image view
-
-    VkImageViewCreateInfo img_view_info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .viewType = VK_IMAGE_VIEW_TYPE_CUBE,
-        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
-        .image = img_envmap,
-        .subresourceRange = subresource_range,
-        .components = {
-            VK_COMPONENT_SWIZZLE_R,
-            VK_COMPONENT_SWIZZLE_G,
-            VK_COMPONENT_SWIZZLE_B,
-            VK_COMPONENT_SWIZZLE_A,
-        },
-    };
-    _VK(vkCreateImageView(qvk.device, &img_view_info, NULL, &imv_envmap));
-    ATTACH_LABEL_VARIABLE(imv_envmap, IMAGE_VIEW);
-
-    // cube descriptor layout
-    {
-        VkDescriptorImageInfo desc_img_info = {
-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .imageView = imv_envmap,
-            .sampler = qvk.tex_sampler,
-        };
-
-        VkWriteDescriptorSet s = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = qvk.desc_set_textures_even,
-            .dstBinding = BINDING_OFFSET_PHYSICAL_SKY,
-            .dstArrayElement = 0,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 1,
-            .pImageInfo = &desc_img_info,
-        };
-
-        vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-        s.dstSet = qvk.desc_set_textures_odd;
-        vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-    }
-
-    // image descriptor
-    {
-        VkDescriptorImageInfo desc_img_info = {
-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .imageView = imv_envmap,
-        };
-
-        VkWriteDescriptorSet s = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = qvk.desc_set_textures_even,
-            .dstBinding = BINDING_OFFSET_PHYSICAL_SKY_IMG,
-            .dstArrayElement = 0,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            .descriptorCount = 1,
-            .pImageInfo = &desc_img_info,
-        };
-
-        vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-        s.dstSet = qvk.desc_set_textures_odd;
-        vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-    }
-    return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_physical_sky_initialize()
 {
 	current_preset = 0;
@@ -253,43 +165,6 @@ vkpt_physical_sky_initialize()
 	SkyInitializeDataGPU();
 
 	InitializeShadowmapResources();
-
-	{
-		VkDescriptorSetLayout desc_set_layouts[] = {
-			qvk.desc_set_layout_ubo,
-			qvk.desc_set_layout_textures,
-			qvk.desc_set_layout_vertex_buffer,
-			*SkyGetDescriptorLayout()
-		};
-
-		VkPushConstantRange push_constant_range = {
-			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-			.offset = 0,
-			.size = sizeof(float) * 16,
-		};
-
-		CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_physical_sky,
-			.setLayoutCount = LENGTH(desc_set_layouts),
-			.pSetLayouts = desc_set_layouts,
-			.pushConstantRangeCount = 1,
-			.pPushConstantRanges = &push_constant_range,
-		);
-
-		ATTACH_LABEL_VARIABLE(pipeline_layout_physical_sky, PIPELINE_LAYOUT);
-	}
-
-	{
-		VkDescriptorSetLayout desc_set_layouts[] = {
-			qvk.desc_set_layout_ubo,
-			qvk.desc_set_layout_vertex_buffer
-		};
-
-		CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_resolve,
-			.setLayoutCount = LENGTH(desc_set_layouts),
-			.pSetLayouts = desc_set_layouts,
-			);
-		ATTACH_LABEL_VARIABLE(pipeline_layout_resolve, PIPELINE_LAYOUT);
-	}
 
 	if (!sdl_initialized)
 	{
@@ -311,7 +186,7 @@ vkpt_physical_sky_initialize()
     return initializeEnvTexture(width, height);
 }
 
-VkResult
+enum RIResult_e
 vkpt_physical_sky_destroy()
 {
 	current_preset = 0;
@@ -319,10 +194,6 @@ vkpt_physical_sky_destroy()
 	ReleaseShadowmapResources();
 	SkyReleaseDataGPU();
 	
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_physical_sky, NULL);
-	pipeline_layout_physical_sky = VK_NULL_HANDLE;
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_resolve, NULL);
-	pipeline_layout_resolve = VK_NULL_HANDLE;
 	destroyEnvTexture();
 
 	if (game_controller)
@@ -331,18 +202,18 @@ vkpt_physical_sky_destroy()
 		game_controller = 0;
 	}
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult 
+enum RIResult_e 
 vkpt_physical_sky_beginRegistration() 
 {
     physical_sky_planet_albedo_map = 0;
     physical_sky_planet_normal_map = 0;
-    return VK_SUCCESS;
+    return RI_SUCCESS;
 }
 
-VkResult 
+enum RIResult_e 
 vkpt_physical_sky_endRegistration()
 {
     if (physical_sky_space->integer > 0)
@@ -357,103 +228,41 @@ vkpt_physical_sky_endRegistration()
             physical_sky_planet_normal_map = normal_map - r_images;
         }
     }
-    return VK_SUCCESS;
+    return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_physical_sky_create_pipelines()
 {
-	{
-		VkComputePipelineCreateInfo pipeline_info = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_PHYSICAL_SKY_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_physical_sky
-		};
+	vkpt_pass_load(&pass_physical_sky, "physicalSky");
+	vkpt_pass_load(&pass_physical_sky_space, "physicalSkySpace");
+	vkpt_pass_load(&pass_resolve, "skyBufferResolve");
 
-		_VK(vkCreateComputePipelines(qvk.device, 0, 1, &pipeline_info, 0, &pipeline_physical_sky));
-	}
+	skyNeedsUpdate = true;
 
-    {
-        VkComputePipelineCreateInfo pipeline_info = {
-            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .stage = SHADER_STAGE(QVK_MOD_PHYSICAL_SKY_SPACE_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-            .layout = pipeline_layout_physical_sky
-        };
-
-        _VK(vkCreateComputePipelines(qvk.device, 0, 1, &pipeline_info, 0, &pipeline_physical_sky_space));
-    }
-
-	{
-		VkComputePipelineCreateInfo pipeline_info = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_SKY_BUFFER_RESOLVE_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_resolve
-		};
-
-		_VK(vkCreateComputePipelines(qvk.device, 0, 1, &pipeline_info, 0, &pipeline_resolve));
-	}
-
-	skyNeedsUpdate = VK_TRUE;
-	
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult
+enum RIResult_e
 vkpt_physical_sky_destroy_pipelines()
 {
-	vkDestroyPipeline(qvk.device, pipeline_physical_sky, NULL);
-	pipeline_physical_sky = VK_NULL_HANDLE;
+	vkpt_pass_unload(&pass_physical_sky);
+	vkpt_pass_unload(&pass_physical_sky_space);
+	vkpt_pass_unload(&pass_resolve);
 
-    vkDestroyPipeline(qvk.device, pipeline_physical_sky_space, NULL);
-    pipeline_physical_sky_space = VK_NULL_HANDLE;
-
-	vkDestroyPipeline(qvk.device, pipeline_resolve, NULL);
-	pipeline_resolve = VK_NULL_HANDLE;
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-#define BARRIER_COMPUTE(cmd_buf, img) \
-	do { \
-		VkImageSubresourceRange subresource_range = { \
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT, \
-			.baseMipLevel   = 0, \
-			.levelCount     = 1, \
-			.baseArrayLayer = 0, \
-			.layerCount     = 1 \
-		}; \
-		IMAGE_BARRIER(cmd_buf, \
-				.image            = img, \
-				.subresourceRange = subresource_range, \
-				.srcAccessMask    = VK_ACCESS_SHADER_WRITE_BIT, \
-				.dstAccessMask    = VK_ACCESS_SHADER_READ_BIT, \
-				.oldLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-				.newLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-		); \
-	} while(0)
-
-
 static void
-reset_sun_color_buffer(VkCommandBuffer cmd_buf)
+reset_sun_color_buffer(struct RICmd *cmd_buf)
 {
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_sun_color.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = VK_ACCESS_UNIFORM_READ_BIT,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
-	);
+	struct RIBuffer *buffer = &qvk.buf_sun_color.ri;
 
-	vkCmdFillBuffer(cmd_buf, qvk.buf_sun_color.buffer,
-		0, VK_WHOLE_SIZE, 0);
-
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_sun_color.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT
-	);
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(buffer,
+		RI_RESOURCE_STATE_SHADER_RESOURCE, RI_RESOURCE_STATE_COPY_DST, RI_STAGE_COMPUTE, RI_STAGE_COPY));
+	ri_cmd_fill_buffer(cmd_buf, vkpt_ri_device(), buffer, 0, sizeof(SunColorBuffer), 0);
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(buffer,
+		RI_RESOURCE_STATE_COPY_DST, RI_RESOURCE_STATE_UNORDERED_ACCESS, RI_STAGE_COPY, RI_STAGE_COMPUTE));
 }
 
 bool vkpt_physical_sky_needs_update()
@@ -461,91 +270,44 @@ bool vkpt_physical_sky_needs_update()
 	return skyNeedsUpdate;
 }
 
-extern float terrain_shadowmap_viewproj[16];
-
-VkResult
-vkpt_physical_sky_record_cmd_buffer(VkCommandBuffer cmd_buf)
+enum RIResult_e
+vkpt_physical_sky_record_cmd_buffer(struct RICmd *cmd_buf)
 {
 	if (!skyNeedsUpdate)
-		return VK_SUCCESS;
+		return RI_SUCCESS;
 
 	RecordCommandBufferShadowmap(cmd_buf);
 
 	reset_sun_color_buffer(cmd_buf);
 
-    {
-        VkDescriptorSet desc_sets[] = {
-            qvk.desc_set_ubo,
-            qvk_get_current_desc_set_textures(),
-            qvk.desc_set_vertex_buffer,
-            SkyGetDescriptorSet()
-        };
-
-        if (physical_sky_space->integer > 0) {
-            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_physical_sky_space);
-        } else {
-            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_physical_sky);
-        }
-
-		vkCmdPushConstants(cmd_buf, pipeline_layout_physical_sky, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 16, terrain_shadowmap_viewproj);
-
-		vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-			pipeline_layout_physical_sky, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+	{
+		struct RIDevice *dev = vkpt_ri_device();
+		vkpt_pass_t *pass = physical_sky_space->integer > 0 ? &pass_physical_sky_space : &pass_physical_sky;
+		const struct RIProgramDescriptorBinding own[] = {
+			ri_program_binding("gPhysicalSkyOut", ri_descriptor_storage_image(dev, &view_physical_sky_storage)),
+			ri_program_binding("gSunColor", vkpt_structured_buffer(&qvk.buf_sun_color, sizeof(int32_t))),
+			ri_program_binding("gSkyParams", SkyGetParametersDescriptor()),
+		};
 		const int group_size = 16;
-		vkCmdDispatch(cmd_buf, width / group_size, height / group_size, 6);
+
+		vkpt_compute_barrier(cmd_buf);
+		vkpt_pass_bind(pass, cmd_buf, own, LENGTH(own));
+		if (pass == &pass_physical_sky)
+			vkpt_pass_push_constants(pass, cmd_buf, terrain_shadowmap_viewproj, sizeof(terrain_shadowmap_viewproj));
+		vkpt_pass_dispatch(cmd_buf, width / group_size, height / group_size, 6);
 	}
-
-	BARRIER_COMPUTE(cmd_buf, img_envmap);
-
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_sun_color.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT
-	);
 
 	{
-		VkDescriptorSet desc_sets[] = {
-			qvk.desc_set_ubo,
-			qvk.desc_set_vertex_buffer,
-		};
+		const struct RIProgramDescriptorBinding own = ri_program_binding("gSunColor",
+			vkpt_structured_buffer(&qvk.buf_sun_color, sizeof(SunColorBuffer)));
 
-		vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_resolve);
-		vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-			pipeline_layout_resolve, 0, LENGTH(desc_sets), desc_sets, 0, 0);
-		
-		vkCmdDispatch(cmd_buf, 1, 1, 1);
+		vkpt_pass_bind(&pass_resolve, cmd_buf, &own, 1);
+		vkpt_pass_dispatch(cmd_buf, 1, 1, 1);
 	}
 
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_sun_color.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT
-	);
+	skyNeedsUpdate = false;
 
-    skyNeedsUpdate = VK_FALSE;
-	
-    return VK_SUCCESS;
-}
-
-static void change_image_layouts(VkImage image, const VkImageSubresourceRange* subresource_range)
-{
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = img_envmap,
-		.subresourceRange = *subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-	);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-	vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
+	return RI_SUCCESS;
 }
 
 static void
@@ -637,7 +399,7 @@ vkpt_evaluate_sun_light(sun_light_t* light, const vec3_t sky_matrix[3], float ti
 
 	if (skyIndex != current_preset)
 	{
-		vkQueueWaitIdle(qvk.queue_graphics);
+		ri_queue_wait_idle(qvk.queue_graphics, vkpt_ri_device());
 		SkyLoadScatterParameters(skyDesc->preset);
 		current_preset = skyIndex;
 	}
@@ -732,7 +494,7 @@ vkpt_evaluate_sun_light(sun_light_t* light, const vec3_t sky_matrix[3], float ti
 					elevation = e;
 				elevation = max(-90, min(90, elevation));
 
-				skyNeedsUpdate = VK_TRUE;
+				skyNeedsUpdate = true;
 			}
 			else
 			{
@@ -770,7 +532,7 @@ vkpt_evaluate_sun_light(sun_light_t* light, const vec3_t sky_matrix[3], float ti
 	VectorCopy(sun_direction_world, light->direction);
 }
 
-VkResult
+enum RIResult_e
 vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light, bool render_world)
 {
     PhysicalSkyDesc_t const * skyDesc = GetSkyPreset(physical_sky->integer);
@@ -849,7 +611,7 @@ vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light,
 		VectorCopy(ground_radiance, ubo->physical_sky_ground_radiance);
     }
 	else
-		skyNeedsUpdate = VK_FALSE;
+		skyNeedsUpdate = false;
 
     // planet
 
@@ -865,7 +627,7 @@ vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light,
 		UpdateTerrainShadowMapView(forward);
 	}
 
-    return VK_SUCCESS;
+    return RI_SUCCESS;
 }
 
 //
@@ -874,8 +636,8 @@ vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light,
 
 void physical_sky_cvar_changed(cvar_t *self)
 {   // cvar callback to trigger a re-render of skybox
-    skyNeedsUpdate = VK_TRUE;
-    vkpt_reset_accumulation();
+    skyNeedsUpdate = true;
+    vkpt_reset_history();
 }
 
 void InitialiseSkyCVars()
@@ -954,7 +716,7 @@ void UpdatePhysicalSkyCVars()
 
 	Cvar_SetValue(sun_angle, sky->sunAngularDiameter, FROM_CODE);
 
-	skyNeedsUpdate = VK_TRUE;
+	skyNeedsUpdate = true;
 }
 
 

@@ -255,7 +255,10 @@ SET(HEADERS_WINDOWS
 )
 
 SET(SRC_VKPT
-	refresh/vkpt/fsr3_backend_vk.cpp
+	refresh/vkpt/ri_host.c
+	refresh/vkpt/ri_pass.c
+	refresh/vkpt/accel.c
+	refresh/vkpt/rc.c
 	refresh/vkpt/asvgf.c
 	refresh/vkpt/bloom.c
 	refresh/vkpt/bsp_mesh.c
@@ -264,11 +267,10 @@ SET(SRC_VKPT
 	refresh/vkpt/fog.c
 	refresh/vkpt/cameras.c
 	refresh/vkpt/freecam.c
-	refresh/vkpt/fsr.c
+	refresh/vkpt/upscale.c
 	refresh/vkpt/main.c
 	refresh/vkpt/material.c
 	refresh/vkpt/matrix.c
-	refresh/vkpt/mgpu.c
 	refresh/vkpt/models.c
 	refresh/vkpt/path_tracer.c
 	refresh/vkpt/physical_sky.c
@@ -282,22 +284,18 @@ SET(SRC_VKPT
 	refresh/vkpt/vertex_buffer.c
 	refresh/vkpt/vk_util.c
 	refresh/vkpt/buddy_allocator.c
-	refresh/vkpt/device_memory_allocator.c
 	refresh/vkpt/god_rays.c
 	refresh/vkpt/conversion.c
 )
 
-IF (CONFIG_VKPT_RENDERER)
-	LIST(APPEND SRC_VKPT refresh/vkpt/nrd.c)
-ENDIF()
-
 SET(HEADERS_VKPT
-	refresh/vkpt/fsr3_backend_vk.h
-	refresh/vkpt/fsr3_backend_vk_private.h
+	refresh/vkpt/ri_host.h
+	refresh/vkpt/ri_pass.h
+	refresh/vkpt/accel.h
+	refresh/vkpt/rc.h
 	refresh/vkpt/vkpt.h
 	refresh/vkpt/vk_util.h
 	refresh/vkpt/buddy_allocator.h
-	refresh/vkpt/device_memory_allocator.h
 	refresh/vkpt/fog.h
 	refresh/vkpt/cameras.h
 	refresh/vkpt/material.h
@@ -306,129 +304,106 @@ SET(HEADERS_VKPT
 	refresh/vkpt/conversion.h
 )
 
-set(SRC_SHADERS
-	refresh/vkpt/shader/animate_materials.comp
-	refresh/vkpt/shader/god_rays_filter.comp
-	refresh/vkpt/shader/god_rays.comp
-	refresh/vkpt/shader/bloom_composite.comp
-	refresh/vkpt/shader/bloom_blur.comp
-	refresh/vkpt/shader/bloom_downscale.comp
-	refresh/vkpt/shader/compositing.comp
-	refresh/vkpt/shader/checkerboard_interleave.comp
-	refresh/vkpt/shader/asvgf_taau.comp
-	refresh/vkpt/shader/instance_geometry.comp
-	refresh/vkpt/shader/normalize_normal_map.comp
-	refresh/vkpt/shader/tone_mapping_histogram.comp
-	refresh/vkpt/shader/tone_mapping_curve.comp
-    refresh/vkpt/shader/tone_mapping_apply.comp
-	refresh/vkpt/shader/physical_sky.comp
-	refresh/vkpt/shader/physical_sky_space.comp
-	refresh/vkpt/shader/shadow_map.vert
-	refresh/vkpt/shader/sky_buffer_resolve.comp
-	refresh/vkpt/shader/stretch_pic.frag
-	refresh/vkpt/shader/stretch_pic.vert
-	refresh/vkpt/shader/final_blit.frag
-	refresh/vkpt/shader/final_blit.vert
-	refresh/vkpt/shader/debug_line.frag
-	refresh/vkpt/shader/debug_line.vert
-)
-
-set(SRC_RT_SHADERS
-	refresh/vkpt/shader/primary_rays.rgen
-	refresh/vkpt/shader/direct_lighting.rgen
-	refresh/vkpt/shader/indirect_lighting.rgen
-	refresh/vkpt/shader/nrd_confidence.rgen
-	refresh/vkpt/shader/path_tracer.rchit
-	refresh/vkpt/shader/path_tracer.rmiss
-	refresh/vkpt/shader/path_tracer_masked.rahit
-	refresh/vkpt/shader/path_tracer_particle.rahit
-	refresh/vkpt/shader/path_tracer_sprite.rahit
-	refresh/vkpt/shader/path_tracer_beam.rahit
-	refresh/vkpt/shader/path_tracer_beam.rint
-	refresh/vkpt/shader/path_tracer_explosion.rahit
-	refresh/vkpt/shader/reflect_refract.rgen
-)
-
-IF (CONFIG_VKPT_RENDERER)
-	LIST(APPEND SRC_SHADERS
-		refresh/vkpt/shader/nrd_prepare.comp
-		refresh/vkpt/shader/nrd_confidence_filter.comp
-		refresh/vkpt/shader/nrd_composite.comp
-	)
-ENDIF()
-
 # Only build shaders in 64-bit builds, because the client
 # is also only built for 64-bit systems.
 IF(IS_64_BIT)
-    include(../cmake/compileShaders.cmake)
-
-    foreach(s ${SRC_RT_SHADERS})
-        get_filename_component(shader_name ${s} NAME)
-        get_filename_component(shader_ext ${s} EXT)
-        compile_shader(SOURCE_FILE ${s} OUTPUT_FILE_LIST shader_bytecode OUTPUT_FILE_NAME "${shader_name}.pipeline")
-        if (shader_ext STREQUAL ".rgen")
-            # OPTIMIZE: these ray-query variants compile to one big compute
-            # shader each; unoptimized they exceed the Adreno shader compiler's
-            # size limit and vkCreateComputePipelines fails with VK_ERROR_UNKNOWN.
-            compile_shader(SOURCE_FILE ${s} OUTPUT_FILE_LIST shader_bytecode OUTPUT_FILE_NAME "${shader_name}.query" DEFINES "-DKHR_RAY_QUERY" STAGE "comp" OPTIMIZE)
-        endif()
-    endforeach()
-
-    foreach(s ${SRC_SHADERS})
-        compile_shader(SOURCE_FILE ${s} INCLUDES "-I${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr" OUTPUT_FILE_LIST shader_bytecode)
-    endforeach()
+    # The radiance-cascade passes (refresh/vkpt/rc.c), written in Slang: one
+    # SPIR-V module per entry point with the Vulkan backend, one Metal artifact set
+    # per entry point with the Metal one.
+    include(../cmake/compileSlang.cmake)
+    set(SRC_SLANG_SHADERS
+        "RcPrepare:rcAge" "RcPrepare:rcVoxelAge" "RcPrepare:rcRegisterProbes" "RcPrepare:rcCompact"
+        "RcSplit:rcPixelRayClaim" "RcSplit:rcPixelRayTrace" "RcSplit:rcDepositRays"
+        "RcResolve:rcMergeProbes"
+        "RcGather:rcGather"
+        "RcDirect:rcDirectTrace" "RcDirect:rcDirectTemporal" "RcDirect:rcDirectSpatial"
+        "RcFilter:rcIndirectTemporal" "RcFilter:rcIndirectSpatial"
+        "RcCompose:rcCompose")
+    # Entries that slangc cannot compile for Metal yet; they get SPIR-V only.
+    set(SLANG_METAL_SKIP_ENTRIES)
+    if(SLANG_COMPILER)
+        foreach(s ${SRC_SLANG_SHADERS})
+            string(REPLACE ":" ";" slang_fields "${s}")
+            list(GET slang_fields 0 slang_file)
+            list(GET slang_fields 1 slang_entry)
+            compile_slang(SOURCE_FILE refresh/vkpt/slang/RC/${slang_file}.cs.slang ENTRY ${slang_entry}
+                OUTPUT_FILE_LIST slang_bytecode)
+        endforeach()
+        # The renderer's other passes.
+        foreach(s "NormalizeNormalMap:normalizeNormalMap:compute"
+                  "StretchPic:stretchPicVs:vertex" "StretchPic:stretchPicFs:fragment"
+                  "FinalBlit:finalBlitVs:vertex" "FinalBlit:finalBlitFs:fragment"
+                  "Compositing:compositing:compute" "Interleave:interleave:compute" "Taau:taau:compute"
+                  "BloomBlur:bloomBlur:compute" "BloomComposite:bloomComposite:compute"
+                  "BloomDownscale:bloomDownscale:compute"
+                  "ToneMapHistogram:toneMapHistogram:compute" "ToneMapCurve:toneMapCurve:compute"
+                  "ToneMapApply:toneMapApplySdr:compute" "ToneMapApply:toneMapApplyHdr:compute"
+                  "InstanceGeometry:instanceGeometry:compute" "AnimateMaterials:animateMaterials:compute"
+                  "PrimaryRays:primaryRays:compute"
+                  "ReflectRefract:reflectRefractFirst:compute" "ReflectRefract:reflectRefractNext:compute"
+                  "PhysicalSky:physicalSky:compute" "PhysicalSkySpace:physicalSkySpace:compute"
+                  "SkyBufferResolve:skyBufferResolve:compute" "ShadowMap:shadowMapVs:vertex"
+                  "GodRays:godRays:compute" "GodRaysFilter:godRaysFilter:compute"
+                  "DebugLine:debugLineVs:vertex" "DebugLine:debugLineFs:fragment")
+            string(REPLACE ":" ";" slang_fields "${s}")
+            list(GET slang_fields 0 slang_file)
+            list(GET slang_fields 1 slang_entry)
+            list(GET slang_fields 2 slang_stage)
+            compile_slang(SOURCE_FILE refresh/vkpt/slang/${slang_file}.slang ENTRY ${slang_entry}
+                STAGE ${slang_stage} OUTPUT_FILE_LIST slang_bytecode)
+        endforeach()
+        slang_report_metal()
+        list(APPEND shader_bytecode ${slang_bytecode})
+    endif()
 
     add_custom_target(shaders DEPENDS ${shader_bytecode})
 
-    if(TARGET glslang-standalone)
-        add_dependencies(shaders glslang-standalone)
-    endif()
-
-    # Build the Q2RTX-owned manifest from the actual SPIR-V and reflection
-    # outputs, then embed those rows in the host table. This keeps generated
-    # shader data out of the SDK and makes the table reproducible.
+    # The layout and reference checks below are Python scripts.
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
     if(BUILD_TESTING)
-        add_executable(fsr_image_extent_test refresh/vkpt/tests/fsr_image_extent_test.c)
-        add_test(NAME fsr_image_extent COMMAND fsr_image_extent_test)
+        # The arithmetic rc.c shares with the radiance-cascade shaders.
+        add_executable(rc_types_test refresh/vkpt/tests/rc_types_test.c)
+        if(UNIX)
+            target_link_libraries(rc_types_test PRIVATE m)
+        endif()
+        add_test(NAME rc_types COMMAND rc_types_test)
+
+        # The Slang declarations of the renderer's buffers (slang/Q2Scene.slang)
+        # against the C ones, through what slangc wrote: the reflection of the
+        # Metal shaders, and SPIR-V, which takes spirv-dis to read.
+        set(scene_layout_dis "-")
+        set(scene_layout_files)
+        if(SLANG_COMPILER AND RI_SUPPORT_VULKAN)
+            find_program(SPIRV_DIS_COMMAND NAMES spirv-dis
+                HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+            if(SPIRV_DIS_COMMAND)
+                set(scene_layout_dis ${SPIRV_DIS_COMMAND})
+                foreach(entry rcPixelRayTrace rcDirectTrace rcCompose)
+                    list(APPEND scene_layout_files ${CMAKE_SOURCE_DIR}/baseq2/shader_vkpt/${entry}.spv)
+                endforeach()
+            endif()
+        endif()
+        if(SLANG_COMPILER AND RI_SUPPORT_METAL)
+            list(APPEND scene_layout_files
+                ${CMAKE_SOURCE_DIR}/baseq2/shader_vkpt/rcDirectTrace.metal.reflection-v1.json)
+        endif()
+        if(scene_layout_files)
+            add_executable(scene_layout refresh/vkpt/tests/scene_layout.c)
+            add_dependencies(scene_layout shaders)
+            add_test(NAME scene_layout
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/tests/check_scene_layout.py
+                    $<TARGET_FILE:scene_layout> ${scene_layout_dis} ${scene_layout_files})
+        else()
+            message(STATUS "slangc or spirv-dis not found: scene_layout test disabled")
+        endif()
         add_test(NAME vkpt_gradient_texture_reference_check
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_SOURCE_DIR}/scripts/check_vkpt_gradient_texture.py
                 ${CMAKE_SOURCE_DIR})
     endif()
 
-    set(FSR3_VKPT_MANIFEST ${CMAKE_CURRENT_BINARY_DIR}/refresh/vkpt/fsr3/fsr3_vkpt_manifest.json)
-    set(FSR3_MANIFEST_ARGS)
-    foreach(row ${Q2RTX_FSR3_SHADER_MANIFEST_ROWS})
-        string(REPLACE "|" ";" row_fields "${row}")
-        list(GET row_fields 0 row_name)
-        list(GET row_fields 1 row_pass)
-        list(GET row_fields 2 row_options)
-        list(GET row_fields 3 row_spirv)
-        list(GET row_fields 4 row_metadata)
-        list(APPEND FSR3_MANIFEST_ARGS --row ${row_name} ${row_pass} ${row_options}
-            ${row_spirv} ${row_metadata})
-    endforeach()
-    add_custom_command(OUTPUT ${FSR3_VKPT_MANIFEST}
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr3/generate_blob_manifest.py
-                ${FSR3_VKPT_MANIFEST} ${FSR3_MANIFEST_ARGS}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr3/generate_blob_manifest.py
-                ${Q2RTX_FSR3_SHADER_BYTECODE})
-
-    set(FSR3_VKPT_TABLE ${CMAKE_CURRENT_BINARY_DIR}/refresh/vkpt/fsr3/fsr3_vkpt_generated.h)
-    add_custom_command(OUTPUT ${FSR3_VKPT_TABLE}
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr3/generate_blob_table.py
-                ${FSR3_VKPT_MANIFEST} ${FSR3_VKPT_TABLE}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr3/generate_blob_table.py
-                ${FSR3_VKPT_MANIFEST})
-    add_library(fsr3_vkpt STATIC refresh/vkpt/fsr3/fsr3_vkpt_blobs.cpp ${FSR3_VKPT_TABLE})
-    target_include_directories(fsr3_vkpt PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr3
-        ${CMAKE_CURRENT_BINARY_DIR}/refresh/vkpt/fsr3)
-    add_executable(fsr3_vkpt_blob_host EXCLUDE_FROM_ALL refresh/vkpt/fsr3/fsr3_vkpt_blob_host.cpp)
-    target_link_libraries(fsr3_vkpt_blob_host PRIVATE fsr3_vkpt)
-    target_include_directories(fsr3_vkpt_blob_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr3)
 ENDIF()
 
 # Embed version number
@@ -492,7 +467,7 @@ IF(WIN32)
         ADD_EXECUTABLE(client WIN32 
             ${SRC_CLIENT} ${HEADERS_CLIENT} 
             ${SRC_COMMON} ${HEADERS_COMMON} 
-            ${SRC_REFRESH} ${SRC_SHADERS} 
+            ${SRC_REFRESH} 
             ${SRC_SHARED} 
             ${SRC_WINDOWS} ${SRC_WINDOWS_CLIENT} ${HEADERS_WINDOWS}
             ${SRC_SERVER} ${HEADERS_SERVER}
@@ -513,7 +488,7 @@ ELSE()
         ADD_EXECUTABLE(client
             ${SRC_CLIENT} ${HEADERS_CLIENT} 
             ${SRC_COMMON} ${HEADERS_COMMON} 
-            ${SRC_REFRESH} ${SRC_SHADERS} 
+            ${SRC_REFRESH} 
             ${SRC_SHARED} 
             ${SRC_LINUX} ${SRC_LINUX_CLIENT}
             ${SRC_SERVER} ${HEADERS_SERVER}
@@ -556,60 +531,20 @@ IF (TARGET client)
 		)
         LINK_DIRECTORIES(client PRIVATE ${CMAKE_SOURCE_DIR})
         TARGET_COMPILE_DEFINITIONS(client PRIVATE REF_VKPT=1 USE_REF=1)
-        IF (CONFIG_VKPT_ENABLE_DEVICE_GROUPS)
-            TARGET_COMPILE_DEFINITIONS(client PRIVATE VKPT_DEVICE_GROUPS)
-        ENDIF()
-        if (CONFIG_VKPT_ENABLE_IMAGE_DUMPS)
-            TARGET_COMPILE_DEFINITIONS(client PRIVATE VKPT_IMAGE_DUMPS)
-        ENDIF()
-        IF (WIN32)
-        TARGET_LINK_LIBRARIES(client vulkan-1)
-        ELSE ()
-        TARGET_LINK_LIBRARIES(client vulkan)
+        # RI owns the graphics device, swapchain and command rings
+        # (refresh/vkpt/ri_host.c). The renderer uses more command buffers per
+        # frame than RI's default ring size allows for.
+        ADD_SUBDIRECTORY(refresh/ri)
+        TARGET_COMPILE_DEFINITIONS(ri PUBLIC RI_COMMAND_RING_CMD_PER_POOL=64)
+        TARGET_LINK_LIBRARIES(client ri ri_upscale)
+        IF (RI_SUPPORT_VULKAN)
+            IF (WIN32)
+                TARGET_LINK_LIBRARIES(client vulkan-1)
+            ELSE ()
+                TARGET_LINK_LIBRARIES(client vulkan)
+            ENDIF()
         ENDIF()
 
-		TARGET_SOURCES(client PRIVATE
-			refresh/vkpt/nrd_integration.cpp
-			refresh/vkpt/vkpt.h
-		)
-		TARGET_INCLUDE_DIRECTORIES(client PRIVATE
-			${CMAKE_SOURCE_DIR}/extern/NRD/Include
-			${CMAKE_SOURCE_DIR}/extern/NRD/Integration
-		)
-		TARGET_COMPILE_DEFINITIONS(client PRIVATE CONFIG_VKPT_NRD=1)
-		TARGET_LINK_LIBRARIES(client NRD NRDIntegration NRI)
-		TARGET_LINK_LIBRARIES(client ffx_fsr3upscaler fsr3_vkpt)
-
-		IF (BUILD_TESTING)
-			ENABLE_TESTING()
-			ADD_EXECUTABLE(nrd_math_test refresh/vkpt/nrd_math_test.cpp)
-			TARGET_LINK_LIBRARIES(nrd_math_test PRIVATE MathLib)
-			IF (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
-				TARGET_COMPILE_OPTIONS(nrd_math_test PRIVATE -mssse3)
-			ENDIF()
-			ADD_TEST(NAME nrd_math COMMAND nrd_math_test)
-            include(refresh/vkpt/tests/nrd_tests.cmake)
-			ADD_EXECUTABLE(fsr3_vkpt_backend_test
-				refresh/vkpt/fsr3_backend_vk_test.cpp
-				refresh/vkpt/fsr3_backend_vk.cpp
-			)
-			TARGET_INCLUDE_DIRECTORIES(fsr3_vkpt_backend_test PRIVATE
-				${CMAKE_SOURCE_DIR}/inc
-				${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt
-				${CMAKE_SOURCE_DIR}/extern/SDL2
-				${CMAKE_SOURCE_DIR}/extern/Vulkan-Headers/include
-				${CMAKE_SOURCE_DIR}/extern/FidelityFX-SDK/Kits/FidelityFX/api/internal
-			)
-			TARGET_COMPILE_DEFINITIONS(fsr3_vkpt_backend_test PRIVATE
-				HAVE_CONFIG_H=1 VKPT_DEVICE_GROUPS AL_LIBTYPE_STATIC
-				USE_CLIENT=1 USE_FIXED_LIBAL=1 USE_SDL=1 USE_SAVEGAMES=1
-				USE_PROTOCOL_EXTENSIONS=1 REF_VKPT=1 USE_REF=1
-			)
-			TARGET_COMPILE_OPTIONS(fsr3_vkpt_backend_test PRIVATE -UNDEBUG)
-			TARGET_LINK_LIBRARIES(fsr3_vkpt_backend_test PRIVATE fsr3_vkpt vulkan)
-			ADD_DEPENDENCIES(fsr3_vkpt_backend_test fsr3_vkpt_blob_host)
-			ADD_TEST(NAME fsr3_vkpt_backend COMMAND fsr3_vkpt_backend_test)
-		ENDIF()
 	ENDIF()
 
     TARGET_LINK_LIBRARIES(client stb)
@@ -627,7 +562,6 @@ SOURCE_GROUP("common\\sources" FILES ${SRC_COMMON})
 SOURCE_GROUP("common\\headers" FILES ${HEADERS_COMMON})
 SOURCE_GROUP("refresh\\sources" FILES ${SRC_REFRESH} ${SRC_VKPT})
 SOURCE_GROUP("refresh\\headers" FILES ${HEADERS_VKPT})
-SOURCE_GROUP("refresh\\shaders" FILES ${SRC_SHADERS})
 SOURCE_GROUP("shared\\sources" FILES ${SRC_SHARED})
 SOURCE_GROUP("windows\\sources" FILES ${SRC_WINDOWS})
 SOURCE_GROUP("windows\\headers" FILES ${HEADERS_WINDOWS})
@@ -677,7 +611,12 @@ if(TARGET client)
 endif()
 
 IF(UNIX)
-    TARGET_LINK_LIBRARIES(server dl rt m pthread)
+    IF(APPLE)
+        # macOS has no librt; its functions are in libSystem.
+        TARGET_LINK_LIBRARIES(server dl m pthread)
+    ELSE()
+        TARGET_LINK_LIBRARIES(server dl rt m pthread)
+    ENDIF()
     IF(TARGET client)
         TARGET_LINK_LIBRARIES(client m)
     ENDIF()
@@ -731,7 +670,12 @@ SET_TARGET_PROPERTIES(game
 )
 
 IF(IS_64_BIT)
-	IF(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
+	IF(CMAKE_OSX_ARCHITECTURES)
+		SET(GAME_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+	ELSE()
+		SET(GAME_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+	ENDIF()
+	IF(GAME_ARCH MATCHES "^(aarch64|arm64)$") # must match CPUSTRING in inc/shared/config.h
 		SET_TARGET_PROPERTIES(game
 			PROPERTIES
 			LIBRARY_OUTPUT_NAME "gameaarch64"

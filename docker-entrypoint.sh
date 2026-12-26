@@ -15,7 +15,6 @@ export CC="${CC:-gcc-14}" CXX="${CXX:-g++-14}"
 # Binaries still land at the repo root regardless of the build dir.
 cmake -B ./build-docker -GNinja \
     -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-    -DCONFIG_BUILD_GLSLANG=ON \
     ${CMAKE_ARGS}
 
 cmake --build ./build-docker -j"$(nproc)"

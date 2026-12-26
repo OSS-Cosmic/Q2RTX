@@ -54,15 +54,17 @@ struct AtmosphereParameters
 };
 
 
-VkResult SkyInitializeDataGPU(void);
+enum RIResult_e SkyInitializeDataGPU(void);
 void SkyReleaseDataGPU(void);
 void UpdateTerrainShadowMapView(vec3_t forward);
-VkResult SkyLoadScatterParameters(SkyPreset preset);
+enum RIResult_e SkyLoadScatterParameters(SkyPreset preset);
 
-VkDescriptorSetLayout* SkyGetDescriptorLayout(void);
-VkDescriptorSet SkyGetDescriptorSet(void);
+// The AtmosphereParameters buffer
+struct RIDescriptor SkyGetParametersDescriptor(void);
 
-void RecordCommandBufferShadowmap(VkCommandBuffer cmd_buf);
+extern float terrain_shadowmap_viewproj[16];
+
+void RecordCommandBufferShadowmap(struct RICmd *cmd_buf);
 
 void InitializeShadowmapResources(void);
 void ReleaseShadowmapResources(void);

@@ -29,24 +29,20 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 //
 // The tone mapper consists of three compute shaders, a utilities file, and
 // a CPU-side code file. For an overview of the tone mapper, see
-// `tone_mapping_histogram.comp`.
+// `slang/ToneMapHistogram.slang`.
 //
 // Here are the functions in this file:
-//   VkResult vkpt_tone_mapping_initialize() - creates our pipeline layouts
-//
-//   VkResult vkpt_tone_mapping_destroy() - destroys our pipeline layouts
-//
 //   void vkpt_tone_mapping_request_reset() - tells the tone mapper to calculate
 // the next tone curve without blending with previous frames' tone curves
 //
-//   VkResult vkpt_tone_mapping_create_pipelines() - creates our pipelines
+//   enum RIResult_e vkpt_tone_mapping_create_pipelines() - creates our pipelines
 //
-//   VkResult vkpt_tone_mapping_reset(VkCommandBuffer cmd_buf) - adds commands
+//   enum RIResult_e vkpt_tone_mapping_reset(struct RICmd *cmd_buf) - adds commands
 // to the command buffer to clear the histogram image
 //
-//   VkResult vkpt_tone_mapping_destroy_pipelines() - destroys our pipelines
+//   enum RIResult_e vkpt_tone_mapping_destroy_pipelines() - destroys our pipelines
 //
-//   VkResult vkpt_tone_mapping_record_cmd_buffer(VkCommandBuffer cmd_buf,
+//   enum RIResult_e vkpt_tone_mapping_record_cmd_buffer(struct RICmd *cmd_buf,
 // float frame_time) - records the commands to apply tone mapping to the
 // VKPT_IMG_TAA_OUTPUT image in-place, given the time between this frame and
 // the previous frame.
@@ -54,6 +50,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // ========================================================================= //
 
 #include "vkpt.h"
+#include "ri_host.h"
+#include "ri_pass.h"
 
 extern cvar_t *cvar_profiler_scale;
 
@@ -64,75 +62,17 @@ enum {
 	TONE_MAPPING_CURVE,
 	TONE_MAPPING_APPLY_SDR,
 	TONE_MAPPING_APPLY_HDR,
-	TM_NUM_PIPELINES
+	TM_NUM_PASSES
 };
 
-static VkPipeline       pipelines[TM_NUM_PIPELINES];
-static VkPipelineLayout pipeline_layout_tone_mapping_histogram;
-static VkPipelineLayout pipeline_layout_tone_mapping_curve;
-static VkPipelineLayout pipeline_layout_tone_mapping_apply;
+static const char *const pass_entries[TM_NUM_PASSES] = {
+	[TONE_MAPPING_HISTOGRAM] = "toneMapHistogram",
+	[TONE_MAPPING_CURVE] = "toneMapCurve",
+	[TONE_MAPPING_APPLY_SDR] = "toneMapApplySdr",
+	[TONE_MAPPING_APPLY_HDR] = "toneMapApplyHdr",
+};
+static vkpt_pass_t passes[TM_NUM_PASSES];
 static int reset_required = 1; // If 1, recomputes tone curve based only on this frame
-
-// Creates our pipeline layouts.
-VkResult
-vkpt_tone_mapping_initialize()
-{
-	VkDescriptorSetLayout desc_set_layouts[] = {
-		qvk.desc_set_layout_ubo, 
-		qvk.desc_set_layout_textures,
-		qvk.desc_set_layout_vertex_buffer
-	};
-
-	VkPushConstantRange push_constant_range_curve = {
-		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-		.offset = 0,
-		.size = 16*sizeof(float)
-	};
-
-	VkPushConstantRange push_constant_range_apply = {
-		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-		.offset = 0,
-		.size = 3*sizeof(float)
-	};
-
-	CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_tone_mapping_histogram,
-		.setLayoutCount = LENGTH(desc_set_layouts),
-		.pSetLayouts = desc_set_layouts,
-		.pushConstantRangeCount = 0,
-		.pPushConstantRanges = NULL
-	);
-	ATTACH_LABEL_VARIABLE(pipeline_layout_tone_mapping_histogram, PIPELINE_LAYOUT);
-
-	CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_tone_mapping_curve,
-		.setLayoutCount = LENGTH(desc_set_layouts),
-		.pSetLayouts = desc_set_layouts,
-		.pushConstantRangeCount = 1,
-		.pPushConstantRanges = &push_constant_range_curve
-	);
-	ATTACH_LABEL_VARIABLE(pipeline_layout_tone_mapping_curve, PIPELINE_LAYOUT);
-
-	CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_tone_mapping_apply,
-		.setLayoutCount = LENGTH(desc_set_layouts),
-		.pSetLayouts = desc_set_layouts,
-		.pushConstantRangeCount = 1,
-		.pPushConstantRanges = &push_constant_range_apply
-	);
-	ATTACH_LABEL_VARIABLE(pipeline_layout_tone_mapping_apply, PIPELINE_LAYOUT);
-
-	return VK_SUCCESS;
-}
-
-
-// Destroys our pipeline layouts.
-VkResult
-vkpt_tone_mapping_destroy()
-{
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_tone_mapping_histogram, NULL);
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_tone_mapping_curve, NULL);
-	vkDestroyPipelineLayout(qvk.device, pipeline_layout_tone_mapping_apply, NULL);
-	return VK_SUCCESS;
-}
-
 
 // Tells the tone mapper to calculate the next tone curve without blending with
 // previous frames' tone curves.
@@ -144,117 +84,45 @@ vkpt_tone_mapping_request_reset()
 
 
 // Creates our pipelines.
-VkResult
+enum RIResult_e
 vkpt_tone_mapping_create_pipelines()
 {
-	VkSpecializationMapEntry specEntries[] = {
-		{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) }
-	};
-
-	// "HDR tone mapping" flag
-	uint32_t spec_data[] = {
-		0,
-		1,
-	};
-
-	VkSpecializationInfo specInfo_SDR = {.mapEntryCount = 1, .pMapEntries = specEntries, .dataSize = sizeof(uint32_t), .pData = &spec_data[0]};
-	VkSpecializationInfo specInfo_HDR = {.mapEntryCount = 1, .pMapEntries = specEntries, .dataSize = sizeof(uint32_t), .pData = &spec_data[1]};
-
-	VkComputePipelineCreateInfo pipeline_info[TM_NUM_PIPELINES] = {
-		[TONE_MAPPING_HISTOGRAM] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_TONE_MAPPING_HISTOGRAM_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_tone_mapping_histogram,
-		},
-		[TONE_MAPPING_CURVE] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE(QVK_MOD_TONE_MAPPING_CURVE_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
-			.layout = pipeline_layout_tone_mapping_curve,
-		},
-		[TONE_MAPPING_APPLY_SDR] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE_SPEC(QVK_MOD_TONE_MAPPING_APPLY_COMP, VK_SHADER_STAGE_COMPUTE_BIT, &specInfo_SDR),
-			.layout = pipeline_layout_tone_mapping_apply,
-		},
-		[TONE_MAPPING_APPLY_HDR] = {
-			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage = SHADER_STAGE_SPEC(QVK_MOD_TONE_MAPPING_APPLY_COMP, VK_SHADER_STAGE_COMPUTE_BIT, &specInfo_HDR),
-			.layout = pipeline_layout_tone_mapping_apply,
-		},
-	};
-
-	_VK(vkCreateComputePipelines(qvk.device, 0, LENGTH(pipeline_info), pipeline_info, 0, pipelines));
+	for (int i = 0; i < TM_NUM_PASSES; i++)
+		vkpt_pass_load(&passes[i], pass_entries[i]);
 
 	reset_required = 1;
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
-
 
 // Adds commands to the command buffer to clear the histogram image.
-VkResult
-vkpt_tone_mapping_reset(VkCommandBuffer cmd_buf)
+enum RIResult_e
+vkpt_tone_mapping_reset(struct RICmd *cmd_buf)
 {
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_tonemap.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = 0,
-		.dstAccessMask = 0
-	);
+	struct RIBuffer *buffer = &qvk.buf_tonemap.ri;
 
-	vkCmdFillBuffer(cmd_buf, qvk.buf_tonemap.buffer,
-		0, VK_WHOLE_SIZE, 0);
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(buffer, RI_RESOURCE_STATE_UNORDERED_ACCESS,
+		RI_RESOURCE_STATE_COPY_DST, RI_STAGE_COMPUTE, RI_STAGE_COPY));
+	ri_cmd_fill_buffer(cmd_buf, vkpt_ri_device(), buffer, 0, qvk.buf_tonemap.size, 0);
+	ri_cmd_buffer_barrier(cmd_buf, ri_buffer_barrier(buffer, RI_RESOURCE_STATE_COPY_DST,
+		RI_RESOURCE_STATE_UNORDERED_ACCESS, RI_STAGE_COPY, RI_STAGE_COMPUTE));
 
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_tonemap.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT
-	);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
-
 
 // Destroys our pipelines.
-VkResult
+enum RIResult_e
 vkpt_tone_mapping_destroy_pipelines()
 {
-	for (int i = 0; i < TM_NUM_PIPELINES; i++)
-		vkDestroyPipeline(qvk.device, pipelines[i], NULL);
-	return VK_SUCCESS;
+	for (int i = 0; i < TM_NUM_PASSES; i++)
+		vkpt_pass_unload(&passes[i]);
+	return RI_SUCCESS;
 }
-
-
-// Shorthand to record a resource barrier on a single image, to prevent threads
-// from trying to read from this image before it has been written to by the
-// previous stage.
-#define BARRIER_COMPUTE(cmd_buf, img) \
-	do { \
-		VkImageSubresourceRange subresource_range = { \
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT, \
-			.baseMipLevel   = 0, \
-			.levelCount     = 1, \
-			.baseArrayLayer = 0, \
-			.layerCount     = 1 \
-		}; \
-		IMAGE_BARRIER(cmd_buf, \
-				.image            = img, \
-				.subresourceRange = subresource_range, \
-				.srcAccessMask    = VK_ACCESS_SHADER_WRITE_BIT, \
-				.dstAccessMask    = VK_ACCESS_SHADER_READ_BIT, \
-				.oldLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-				.newLayout        = VK_IMAGE_LAYOUT_GENERAL, \
-		); \
-	} while(0)
-
 
 // Records the commands to apply tone mapping to the VKPT_IMG_TAA_OUTPUT image
 // in-place, given the time between this frame and the previous frame.
-VkResult
-vkpt_tone_mapping_record_cmd_buffer(VkCommandBuffer cmd_buf, float frame_time)
+enum RIResult_e
+vkpt_tone_mapping_record_cmd_buffer(struct RICmd *cmd_buf, float frame_time)
 {
 	if (reset_required)
 	{
@@ -262,38 +130,18 @@ vkpt_tone_mapping_record_cmd_buffer(VkCommandBuffer cmd_buf, float frame_time)
 		vkpt_tone_mapping_reset(cmd_buf);
 	}
 
-	VkDescriptorSet desc_sets[] = {
-		qvk.desc_set_ubo,
-		qvk_get_current_desc_set_textures(),
-		qvk.desc_set_vertex_buffer
-	};
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT]);
-
+	vkpt_compute_barrier(cmd_buf);
 
 	// Record instructions to run the compute shader that updates the histogram.
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[TONE_MAPPING_HISTOGRAM]);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_tone_mapping_histogram, 0, LENGTH(desc_sets), desc_sets, 0, 0);
-
-	vkCmdDispatch(cmd_buf,
+	vkpt_pass_bind(&passes[TONE_MAPPING_HISTOGRAM], cmd_buf, NULL, 0);
+	vkpt_pass_dispatch(cmd_buf,
 		(qvk.extent_taa_output.width + 15) / 16,
 		(qvk.extent_taa_output.height + 15) / 16,
 		1);
 
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_tonemap.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT
-	);
-
-
 	// Record instructions to run the compute shader that computes the tone
 	// curve and autoexposure constants from the histogram.
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[TONE_MAPPING_CURVE]);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_tone_mapping_curve, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+	vkpt_pass_bind(&passes[TONE_MAPPING_CURVE], cmd_buf, NULL, 0);
 
 	// Compute the push constants for the tone curve generation shader:
 	// whether to ignore previous tone curve results, how much to blend this
@@ -334,26 +182,14 @@ vkpt_tone_mapping_record_cmd_buffer(VkCommandBuffer cmd_buf, float frame_time)
 		push_constants_tm2_curve[i + 2] /= gaussian_sum;
 	}
 
-	vkCmdPushConstants(cmd_buf, pipeline_layout_tone_mapping_curve,
-		VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants_tm2_curve), push_constants_tm2_curve);
-
-	vkCmdDispatch(cmd_buf, 1, 1, 1);
-
-	BUFFER_BARRIER(cmd_buf,
-		.buffer = qvk.buf_tonemap.buffer,
-		.offset = 0,
-		.size = VK_WHOLE_SIZE,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT
-	);
-
+	vkpt_pass_push_constants(&passes[TONE_MAPPING_CURVE], cmd_buf, push_constants_tm2_curve, sizeof(push_constants_tm2_curve));
+	vkpt_pass_dispatch(cmd_buf, 1, 1, 1);
 
 	// Record instructions to apply our tone curve to the final image, apply
 	// the autoexposure tone mapper to the final image, and blend the results
 	// of the two techniques.
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[qvk.surf_is_hdr ? TONE_MAPPING_APPLY_HDR : TONE_MAPPING_APPLY_SDR]);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-		pipeline_layout_tone_mapping_apply, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+	vkpt_pass_t *apply = &passes[qvk.surf_is_hdr ? TONE_MAPPING_APPLY_HDR : TONE_MAPPING_APPLY_SDR];
+	vkpt_pass_bind(apply, cmd_buf, NULL, 0);
 
 	// At the end of the hue-preserving tone mapper, the luminance of every
 	// pixel is mapped to the range [0,1]. However, because this tone
@@ -397,22 +233,15 @@ vkpt_tone_mapping_record_cmd_buffer(VkCommandBuffer cmd_buf, float frame_time)
 		knee_b, // knee_b in piecewise knee adjustment
 	};
 
-	vkCmdPushConstants(cmd_buf, pipeline_layout_tone_mapping_apply,
-		VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants_tm2_apply), push_constants_tm2_apply);
-
-	vkCmdDispatch(cmd_buf,
+	vkpt_pass_push_constants(apply, cmd_buf, push_constants_tm2_apply, sizeof(push_constants_tm2_apply));
+	vkpt_pass_dispatch(cmd_buf,
 		(qvk.extent_taa_output.width + 15) / 16,
 		(qvk.extent_taa_output.height + 15) / 16,
 		1);
 
-	// Because VKPT_IMG_TAA_OUTPUT changed, we make sure to wait for the image
-	// to be written before continuing. This could be ensured in several
-	// other ways as well.
-	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT]);
-
 	reset_required = 0;
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 void

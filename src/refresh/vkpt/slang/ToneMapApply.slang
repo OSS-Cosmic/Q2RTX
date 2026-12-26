@@ -1,0 +1,236 @@
+/*
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program; if not, write to the Free Software Foundation, Inc.,
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+*/
+
+import Q2Scene;
+#include "Q2SceneNames.h"
+#include "PassBuffers.h"
+#include "Lib/Utils.h"
+#include "Lib/ToneMappingUtils.h"
+
+// ==========================================================================
+//
+// This is the third part of the shader code for the tone mapper, which is
+// based on part of Eilertsen, Mantiuk, and Unger's paper *Real-time noise-
+// aware tone mapping*, with some additional modifications that we found useful.
+//
+// This compute shader uses the tone mapping curve in q2_tonemap_buffer[0].curve
+// and q2_tonemap_buffer[0].adapted luminance to tone map IMG_TAA_OUTPUT in-place.
+//
+// The tone mapper consists of three compute shaders, a utilities file, and
+// a CPU-side code file. For an overview of the tone mapper, see
+// `ToneMapHistogram.slang`.
+//
+// ==========================================================================
+
+// Process the image in 16x16x1 workgroups.
+
+// Post-tonemapping curve adjustments; see tone_mapping.c for more info.
+struct ToneMapApplyPushConstants
+{
+    float knee_w;
+    float knee_a;
+    float knee_b;
+};
+[[vk::push_constant]] ConstantBuffer<ToneMapApplyPushConstants> gPushConstants;
+
+// When tm_debug is enabled, this displays debugging information for the
+// histogram in one of two modes on the bottom-left side of the screen. This
+// allows you to visualize both the histogram of the HDR image, as well as the
+// computed tone mapping curve.
+float4 show_bar_chart(int2 pos, bool is_curve)
+{
+    const float scale = float(global_ubo.taa_output_height) / float(global_ubo.unscaled_height);
+    const float bin_width = 2 * scale;
+    int2 size = int2(HISTOGRAM_BINS * bin_width, 100 * scale);
+
+    int2 TL, BR;
+    TL.x = int(10 * scale);
+    BR.y = global_ubo.taa_output_height - int(22 * scale);
+    TL.y = BR.y - size.y - 1;
+    BR.x = TL.x + size.x + 1;
+
+    if((pos.x == TL.x || pos.x == BR.x) && (pos.y >= TL.y && pos.y <= BR.y))
+        return float4(0.5);
+
+    if((pos.y == TL.y || pos.y == BR.y) && (pos.x >= TL.x && pos.x <= BR.x))
+        return float4(0.5);
+
+    if(pos.x < TL.x || pos.y < TL.y || pos.x > BR.x  || pos.y > BR.y)
+        return float4(0);
+
+    int bin = int((pos.x - TL.x - 1) / bin_width);
+    float pix_value = (BR.y - pos.y + 1) / float(size.y);
+    float bin_value;
+    if(is_curve)
+    {
+        bin_value = q2_tonemap_buffer[0].curve[bin];
+        const float r = global_ubo.tm_dyn_range_stops;
+        bin_value = 0.5*bin_value/r + 1.0;
+    }
+    else
+    {
+        bin_value = q2_tonemap_buffer[0].normalized[bin];
+    }
+
+    if(pix_value <= bin_value)
+        return float4(1, 1, 1, 1);
+    else
+        return float4(0, 0, 0, 1);
+
+    return float4(0);
+}
+
+// Applies blue-noise-based dithering for linear -> sRGB conversion.
+// This prevents onscreen banding artifacts in areas with subtle gradients.
+float3 srgb_dither(float3 color, int2 ipos)
+{
+    float3 srgb = linear_to_srgb(color);
+    float3 diff = srgb_to_linear(srgb + float3(1.0/256.0)) - color;
+
+    int texnum = global_ubo.current_frame_idx & (NUM_BLUE_NOISE_TEX - 1);
+    int2 texpos = ipos & int2(BLUE_NOISE_RES - 1);
+    float noise = TEX_BLUE_NOISE.Load(int4(int3(texpos, texnum), 0)).r;
+
+    color = color + diff * (noise - 0.5) * 2;
+    return max(float3(0), color);
+}
+
+void tone_map_apply(int2 ipos, bool hdr)
+{
+    const int2 screenSize = int2(global_ubo.taa_output_width, global_ubo.taa_output_height);
+
+    if(any((ipos >= screenSize)))
+        return;
+
+    // Get input color and luminance.
+    float3 input_color = TEX_TAA_OUTPUT.Load(int3(ipos, 0)).rgb;
+    input_color /= STORAGE_SCALE_HDR;
+
+    /* Apply a "colorization" effect.
+     * fs_colorize.rgb is the color, fs_colorize.a is the strength
+     * (with 0 being no colorization, and 1 being replacing the color.) */
+    float3 colorized = global_ubo.fs_colorize.rgb;
+    float colorize_lum = luminance(global_ubo.fs_colorize.rgb);
+    if (colorize_lum > 0)
+        colorized *= 1 / colorize_lum;
+    colorized *= luminance(input_color);
+    input_color = lerp(input_color, colorized, global_ubo.fs_colorize.a);
+
+    // Mix in full screen blend color. Scale it up so it's noticeable against bright pixels as well.
+    float4 blend_color = global_ubo.fs_blend_color;
+    blend_color.rgb *= q2_tonemap_buffer[0].adapted_luminance / max(luminance(blend_color.rgb), exp2(min_log_luminance));
+    blend_color.a = min(blend_color.a, global_ubo.tm_blend_max_alpha);
+
+    // Fade strength of blend effect between center and border
+    float2 norm_pos = (float2(ipos) / float2(screenSize) - float2(0.5)) * float2(2.0 / max(global_ubo.tm_blend_distance_factor, 0.1));
+    float blend_factor = pow(min(length(norm_pos), 1), global_ubo.tm_blend_scale_fade_exp);
+    float blend_color_scale = lerp(global_ubo.tm_blend_scale_center, global_ubo.tm_blend_scale_border,
+                                  smoothstep(0, 1, blend_factor));
+
+    input_color = lerp(input_color, blend_color.rgb, blend_color.a * clamp(blend_color_scale, 0, 1));
+
+    const float lum = max(luminance(input_color), exp2(min_log_luminance));
+
+    // Apply linear interpolation manually
+    // We're currently going to do linear interpolation manually.
+    // Must match ToneMapHistogram.slang.
+    const float biased_log_luminance = log2(lum) * log_luminance_scale + log_luminance_bias;
+    const float histogram_bin = clamp(biased_log_luminance * HISTOGRAM_BINS, 0.0, HISTOGRAM_BINS);
+    const uint left_bin = uint(histogram_bin);
+    const uint right_bin = left_bin + 1;
+    const float right_weight_F = frac(histogram_bin);
+    const float left_weight_F = 1.0 - right_weight_F;
+
+    const float left_tonecurve = q2_tonemap_buffer[0].curve[left_bin];
+    const float right_tonecurve = q2_tonemap_buffer[0].curve[right_bin];
+
+    const float out_log_luminance = left_weight_F * left_tonecurve + right_weight_F * right_tonecurve;
+    const float out_luminance = exp2(out_log_luminance + global_ubo.tm_exposure_bias);
+
+    float3 mapped_color = input_color * out_luminance / lum;
+
+    if(!hdr)
+    {
+        // Finally, since our mapped color has luminance in [0,1], but could have
+        // components greater than 1, we apply a customizable knee to bring all values
+        // fully into range.
+        const float3 step_value = step(global_ubo.tm_knee_start, mapped_color);
+        mapped_color = lerp(mapped_color, (gPushConstants.knee_w*mapped_color + gPushConstants.knee_a)/max(float3(1e-6), mapped_color + gPushConstants.knee_b), step_value);
+    }
+
+    // Original autoexposure tonemapping application code
+    // Exposure adjustment followed by Reinhard tonemapper
+    const float adapted_luminance = q2_tonemap_buffer[0].adapted_luminance;
+    const float scaled_luminance = exp2(global_ubo.tm_exposure_bias - 2) * lum / adapted_luminance;
+    // HDR: Adjust white point upward for large brightness
+    const float white_point = hdr ? max(global_ubo.tm_white_point, global_ubo.tm_hdr_peak_nits / 80) : global_ubo.tm_white_point;
+    // The autoexposure tonemap has its own Reinhard tonemapper that gets applied to luminance only:
+    const float white_point_squared = white_point * white_point;
+    const float mapped_luminance = (scaled_luminance * (1 + scaled_luminance / white_point_squared)) / (1 + scaled_luminance);
+    const float3 ae_mapped_color = input_color * mapped_luminance / lum;
+
+    // Finally, allow for some amount of blending with the original frame:
+    mapped_color = lerp(mapped_color, ae_mapped_color, global_ubo.tm_reinhard);
+
+    if(!hdr)
+    {
+        // Clip to [0,1]:
+        mapped_color = clamp(mapped_color, float3(0), float3(1));
+
+        // Apply dither:
+        mapped_color = srgb_dither(mapped_color, ipos);
+    }
+    else
+    {
+        // HDR: map colors such that values at EV 0 map to a display brightness of 'tm_hdr_peak_nits'
+        const float nits_factor = global_ubo.tm_hdr_peak_nits / 80; // an scRGB luminance of 1.0 is defined as 80 nits
+        const float nits_factor_ui = global_ubo.ui_color_scale;
+        float color_scale = lerp(nits_factor, min(nits_factor, nits_factor_ui), global_ubo.tonemap_hdr_clamp_strength); // clamps color in menu mode, ensures it's legible
+        mapped_color *= color_scale;
+
+        mapped_color.rgb = apply_saturation_scale(mapped_color.rgb, global_ubo.tm_hdr_saturation_scale * 0.01);
+    }
+
+    // Show tonemapping curve if enabled:
+    if(global_ubo.tm_debug != 0)
+    {
+        float4 bar_chart_overlay = show_bar_chart(ipos, global_ubo.tm_debug == 2);
+        if(hdr)
+        {
+            bar_chart_overlay *= float4(float3(global_ubo.ui_color_scale), 1);
+        }
+        mapped_color = lerp(mapped_color.rgb, bar_chart_overlay.rgb, bar_chart_overlay.a);
+    }
+
+    // Write out to image:
+    IMG_TAA_OUTPUT.Store(ipos, float4(mapped_color, 0));
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void toneMapApplySdr(uint3 dispatchID : SV_DispatchThreadID)
+{
+    tone_map_apply(int2(dispatchID.xy), false);
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void toneMapApplyHdr(uint3 dispatchID : SV_DispatchThreadID)
+{
+    tone_map_apply(int2(dispatchID.xy), true);
+}

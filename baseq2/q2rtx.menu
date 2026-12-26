@@ -110,11 +110,8 @@ begin photomode
     style --compact
     title "Photo Mode Settings"
     blank
-    pairs "enable photo mode" pt_accumulation_rendering no 0 yes 1 "yes, hide GUI immediately" 2
     bind "activation key" pause
     toggle "show pause plaque" scr_showpause
-    blank
-    range -f "%.0f" "number of frames to accumulate" pt_accumulation_rendering_framenum 100 8000 100
     blank
     toggle "free camera" pt_freecam
     toggle "depth of field" pt_dof
@@ -144,25 +141,27 @@ begin video
         range -p -f "%.0f%%" "contrast" tm_reinhard 0 1 0.1
 		range "texture LOD bias" pt_texture_lod_bias -2 2 0.5
         pairs "anti-aliasing" flt_taa "none" 0 "temporal AA" 1 "temporal upscaling" 2
-        toggle "AMD FSR 1.0" flt_fsr_enable
-        range --status "lower is sharper" "AMD FSR 1.0 sharpness" flt_fsr_sharpness 0 2 0.01
-        pairs "global illumination" pt_num_bounce_rays low 0.5 medium 1 high 2
+    endif
+    ifeq flt_upscaler_available 1
+        toggle --status "replaces anti-aliasing and the resolution scale" \
+            "MetalFX upscaling" flt_upscaler
+        pairs --status "only effective with MetalFX upscaling" \
+            "MetalFX quality" flt_upscaler_quality "native AA" 0 "quality" 1 "balanced" 2 "performance" 3 "ultra performance" 4
+    endif
+    ifeq vid_rtx 1
+        pairs "global illumination" rc_quality low 1 medium 2 high 3
         pairs "reflection/refraction depth" pt_reflect_refract off 0 1 1 2 2 4 4 8 8
 		toggle --status "turn some monitors in the game into security camera views" \
             "security cameras" pt_cameras
-        toggle "caustics" pt_caustics
         toggle "god rays" gr_enable
         toggle "bloom" bloom_enable
         blank
-        toggle "denoiser" flt_enable
         toggle "textures" flt_fixed_albedo ~1
         pairs "texture filtering" pt_nearest "anisotropic" 0 "mixed" 1 "nearest (noisy)" 2
         pairs --status "experimental feature - simulates reflection and refraction effects in thick glass" \
-            "thick glass refraction" pt_thick_glass "disabled" 0 "photo mode only" 1 "enabled" 2
+            "thick glass refraction" pt_thick_glass "disabled" 0 "enabled" 2
         pairs projection pt_projection perspective 0 panini 1 stereographic 2 cylindrical 3 equirectangular 4 mercator 5
         blank
-		pairs "multi-gpu support" sli "disabled" 0 "when available" 1
-        pairs "ray tracing API" ray_tracing_api "automatic selection" "auto" "prefer KHR_ray_query" "query"  "prefer KHR_ray_tracing_pipeline" "pipeline"
         toggle "GPU profiler" profiler
     endif
 

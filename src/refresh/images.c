@@ -1441,11 +1441,16 @@ static image_t *find_or_load_image(const char *name, size_t len,
             image->flags |= flags & IF_PERMANENT;
             return image;
         }
-        return NULL;
+        // an exact lookup that failed says nothing about the other formats
+        if (!(image->flags & IF_EXACT) || (flags & IF_EXACT))
+            return NULL;
+        List_Remove(&image->entry);
+        memset(image, 0, sizeof(*image));
     }
 
     // allocate image slot
-    image = alloc_image();
+    if (!image)
+        image = alloc_image();
     if (!image) {
         ret = Q_ERR_OUT_OF_SLOTS;
         goto fail;
@@ -1505,6 +1510,9 @@ static image_t *find_or_load_image(const char *name, size_t len,
         } else {
             // don't reload temp pics every frame
             image->upload_width = image->upload_height = 0;
+            image->type = type;
+            image->flags = flags;
+            image->registration_sequence = registration_sequence;
             List_Append(&r_imageHash[hash], &image->entry);
         }
         return NULL;

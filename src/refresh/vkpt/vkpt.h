@@ -20,15 +20,23 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #ifndef  __VKPT_H__
 #define  __VKPT_H__
 
-#include <vulkan/vulkan.h>
 #include <SDL2/SDL.h>
-#include <SDL2/SDL_vulkan.h>
 
 #if !defined(HAVE_M_PI)
 #define HAVE_M_PI
 #endif // !defined(HAVE_M_PI)
 
+#include "ri_types.h"
+#include "ri_command.h"
+#include "ri_timeline.h"
+#include "ri_texture.h"
+#include "ri_texture_view.h"
+#include "ri_descriptor.h"
+#include "ri_program.h"
+#include "ri_swapchain.h"
+#include "ri_host.h"
 #include "vk_util.h"
+#include "accel.h"
 
 #include "shared/shared.h"
 #include "common/bsp.h"
@@ -55,179 +63,55 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define LOG_FUNC() LOG_FUNC_(__func__)
 
 #ifdef USE_DEBUG
-#define _VK(...) \
+#define RI_CHECK(...) \
 	do { \
-		VkResult _res = __VA_ARGS__; \
-		if(_res != VK_SUCCESS) { \
+		enum RIResult_e _res = __VA_ARGS__; \
+		if(_res != RI_SUCCESS) { \
 			Com_EPrintf("error %d executing %s! %s:%d\n", _res, # __VA_ARGS__, __FILE__, __LINE__); \
 		} \
 	} while(0)
 #else
-#define _VK(...) do { __VA_ARGS__; } while(0)
+#define RI_CHECK(...) do { __VA_ARGS__; } while(0)
 #endif
-
-/* see main.c to override default file path. By default it will strip away
- * QVK_MOD_, fix the file ending, and convert to lower case */
-#ifdef CONFIG_VKPT_NRD
-#define LIST_SHADER_MODULES_NRD \
-	SHADER_MODULE_DO(QVK_MOD_NRD_CONFIDENCE_FILTER_COMP)             \
-	SHADER_MODULE_DO(QVK_MOD_NRD_PREPARE_COMP)                       \
-	SHADER_MODULE_DO(QVK_MOD_NRD_COMPOSITE_COMP)
-#else
-#define LIST_SHADER_MODULES_NRD
-#endif
-
-#define LIST_SHADER_MODULES \
-	SHADER_MODULE_DO(QVK_MOD_STRETCH_PIC_VERT)                       \
-	SHADER_MODULE_DO(QVK_MOD_STRETCH_PIC_FRAG)                       \
-	SHADER_MODULE_DO(QVK_MOD_FINAL_BLIT_FRAG)                        \
-	SHADER_MODULE_DO(QVK_MOD_FINAL_BLIT_VERT)                        \
-	SHADER_MODULE_DO(QVK_MOD_INSTANCE_GEOMETRY_COMP)                 \
-	SHADER_MODULE_DO(QVK_MOD_ANIMATE_MATERIALS_COMP)                 \
-	SHADER_MODULE_DO(QVK_MOD_ASVGF_TAAU_COMP)                        \
-	SHADER_MODULE_DO(QVK_MOD_BLOOM_BLUR_COMP)                        \
-	SHADER_MODULE_DO(QVK_MOD_BLOOM_COMPOSITE_COMP)                   \
-	SHADER_MODULE_DO(QVK_MOD_BLOOM_DOWNSCALE_COMP)                   \
-	SHADER_MODULE_DO(QVK_MOD_TONE_MAPPING_HISTOGRAM_COMP)            \
-	SHADER_MODULE_DO(QVK_MOD_TONE_MAPPING_CURVE_COMP)                \
-	SHADER_MODULE_DO(QVK_MOD_TONE_MAPPING_APPLY_COMP)                \
-	SHADER_MODULE_DO(QVK_MOD_PHYSICAL_SKY_COMP)                      \
-	SHADER_MODULE_DO(QVK_MOD_PHYSICAL_SKY_SPACE_COMP)                \
-	SHADER_MODULE_DO(QVK_MOD_SKY_BUFFER_RESOLVE_COMP)                \
-	SHADER_MODULE_DO(QVK_MOD_CHECKERBOARD_INTERLEAVE_COMP)           \
-	SHADER_MODULE_DO(QVK_MOD_GOD_RAYS_COMP)                          \
-	SHADER_MODULE_DO(QVK_MOD_GOD_RAYS_FILTER_COMP)                   \
-	SHADER_MODULE_DO(QVK_MOD_SHADOW_MAP_VERT)                        \
-	SHADER_MODULE_DO(QVK_MOD_COMPOSITING_COMP)                       \
-	SHADER_MODULE_DO(QVK_MOD_NORMALIZE_NORMAL_MAP_COMP)              \
-	SHADER_MODULE_DO(QVK_MOD_DEBUG_LINE_FRAG)                        \
-	SHADER_MODULE_DO(QVK_MOD_DEBUG_LINE_VERT)                        \
-	LIST_SHADER_MODULES_NRD
-
-#define LIST_RT_RGEN_SHADER_MODULES \
-	SHADER_MODULE_DO(QVK_MOD_PRIMARY_RAYS_RGEN)                      \
-	SHADER_MODULE_DO(QVK_MOD_REFLECT_REFRACT_RGEN)                   \
-	SHADER_MODULE_DO(QVK_MOD_DIRECT_LIGHTING_RGEN)                   \
-	SHADER_MODULE_DO(QVK_MOD_NRD_CONFIDENCE_RGEN)                   \
-	SHADER_MODULE_DO(QVK_MOD_INDIRECT_LIGHTING_RGEN)                 \
-
-#define LIST_RT_PIPELINE_SHADER_MODULES \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_RCHIT)                      \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_MASKED_RAHIT)               \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_PARTICLE_RAHIT)             \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_BEAM_RAHIT)                 \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_BEAM_RINT)                  \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_RMISS)                      \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_EXPLOSION_RAHIT)            \
-	SHADER_MODULE_DO(QVK_MOD_PATH_TRACER_SPRITE_RAHIT)               \
-
-
-#define SHADER_STAGE(_module, _stage) \
-	{ \
-		.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, \
-		.stage = _stage, \
-		.module = qvk.shader_modules[_module], \
-		.pName = "main" \
-	}
-
-#define SHADER_STAGE_SPEC(_module, _stage, _spec) \
-	{ \
-		.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, \
-		.stage = _stage, \
-		.module = qvk.shader_modules[_module], \
-		.pName = "main", \
-		.pSpecializationInfo = _spec, \
-	}
-
-enum QVK_SHADER_MODULES {
-#define SHADER_MODULE_DO(a) a,
-	LIST_SHADER_MODULES
-	LIST_RT_RGEN_SHADER_MODULES
-	LIST_RT_PIPELINE_SHADER_MODULES
-#undef SHADER_MODULE_DO
-	NUM_QVK_SHADER_MODULES
-};
 
 #define MAX_FRAMES_IN_FLIGHT 2
 
+typedef struct vkpt_extent_s {
+	uint32_t width;
+	uint32_t height;
+} vkpt_extent_t;
+
+struct RICommandRingBuffer;
+
+// The command buffers of one queue. They belong to RI: one pool per frame in
+// flight, see ri_host.h.
 typedef struct cmd_buf_group_s {
-	uint32_t count_per_frame;
-	uint32_t used_this_frame;
-	VkCommandBuffer* buffers;
-	VkCommandPool command_pool;
-#ifdef USE_DEBUG
-	void** buffer_begin_addrs;
-#endif
+	struct RICommandRingBuffer* ring;
 } cmd_buf_group_t;
 
-typedef struct semaphore_group_s {
-	VkSemaphore image_available;
-	VkSemaphore render_finished;
-	VkSemaphore transfer_finished;
-	VkSemaphore trace_finished;
-	bool trace_signaled;
-} semaphore_group_t;
-
 typedef struct QVK_s {
-	VkInstance                  instance;
-	VkPhysicalDevice            physical_device;
-	VkPhysicalDeviceMemoryProperties mem_properties;
-
-	// number of GPUs we're rendering to --- if DG is disabled, this is 1
-	int							device_count;
-#ifdef VKPT_DEVICE_GROUPS
-	VkPhysicalDevice			device_group_physical_devices[VKPT_MAX_GPUS];
-#endif
-
-	VkDevice                    device;
-	VkQueue                     queue_graphics;
-	VkQueue                     queue_transfer;
-	int32_t                     queue_idx_graphics;
-	int32_t                     queue_idx_transfer;
-	VkSurfaceKHR                surface;
-	VkSwapchainKHR              swap_chain;
-	VkSurfaceFormatKHR          surf_format;
+	struct RIQueue*             queue_graphics;
+	struct RIQueue*             queue_transfer;
+	struct RISwapchain*         swapchain; // NULL while minimized
+	bool                        frame_active; // between a successful R_BeginFrame and R_EndFrame
 	bool                        surf_is_hdr;
 	bool                        surf_vsync;
-	VkPresentModeKHR            present_mode;
-	VkExtent2D                  extent_screen_images;
-	VkExtent2D                  extent_render;
-	VkExtent2D                  extent_render_prev;
-	VkExtent2D                  extent_unscaled;
-	VkExtent2D                  extent_taa_images;
-	VkExtent2D                  extent_taa_output;
+	vkpt_extent_t               extent_screen_images;
+	vkpt_extent_t               extent_render;
+	vkpt_extent_t               extent_render_prev;
+	vkpt_extent_t               extent_unscaled;
+	vkpt_extent_t               extent_taa_images;
+	vkpt_extent_t               extent_taa_output;
 	uint32_t                    gpu_slice_width;
 	uint32_t                    gpu_slice_width_prev;
-	uint32_t                    num_swap_chain_images;
-	VkImage*                    swap_chain_images;
-	VkImageView*                swap_chain_image_views;
 	
-	bool                        use_ray_query;
-	bool                        enable_validation;
-	bool                        supports_fp16;
-	bool                        supports_colorspace;
-	bool                        supports_debug_lines;
-	bool                        supports_smooth_lines;
-	bool                        supports_nrd_device_extensions;
-
-	// Device extensions enabled on qvk.device, for libraries that adopt it.
-	const char* const*          enabled_device_extensions;
-	uint32_t                    num_enabled_device_extensions;
-
 	cmd_buf_group_t             cmd_buffers_graphics;
 	cmd_buf_group_t             cmd_buffers_transfer;
-	semaphore_group_t           semaphores[MAX_FRAMES_IN_FLIGHT][VKPT_MAX_GPUS];
-
-	uint32_t                    num_extensions;
-	VkExtensionProperties       *extensions;
-
-	uint32_t                    num_layers;
-	VkLayerProperties           *layers;
-
-	VkDebugUtilsMessengerEXT    dbg_messenger;
-
-	VkFence                     fences_frame_sync[MAX_FRAMES_IN_FLIGHT];
-
+	// The renderer's submits signal and wait for these (vkpt_submit_command_buffer).
+	struct RITimeline           timeline_transfer; // the transfers a frame starts with
+	struct RITimeline           timeline_trace;    // the end of a frame's ray tracing
+	struct RITimeline           timeline_frame;    // the end of a frame
+	uint64_t                    frame_end[MAX_FRAMES_IN_FLIGHT]; // timeline_frame values
 
 	int                         draw_width;
 	int                         draw_height;
@@ -236,8 +120,6 @@ typedef struct QVK_s {
 	int                         effective_aa_mode;
 
 	SDL_Window                  *window;
-	uint32_t                    num_sdl2_extensions;
-	const char                  **sdl2_extensions;
 
 	uint32_t                    current_swap_chain_image_index;
 	uint32_t                    current_frame_index;
@@ -246,34 +128,16 @@ typedef struct QVK_s {
 	float                       timestampPeriod;
 	bool                        frame_menu_mode;
 
-	VkShaderModule              shader_modules[NUM_QVK_SHADER_MODULES];
+	struct RITexture            frame_images[NUM_VKPT_IMAGES];
+	struct RITextureView        frame_views[NUM_VKPT_IMAGES]; // sampled
+	struct RITextureView        frame_storage_views[NUM_VKPT_IMAGES];
 
-	VkDescriptorSetLayout       desc_set_layout_ubo;
-	VkDescriptorSet             desc_set_ubo;
-
-	VkDescriptorSetLayout       desc_set_layout_textures;
-	VkDescriptorSet             desc_set_textures_even;
-	VkDescriptorSet             desc_set_textures_odd;
-	VkImage                     images      [NUM_VKPT_IMAGES]; // todo: rename to make consistent
-	VkImageView                 images_views[NUM_VKPT_IMAGES]; // todo: rename to make consistent
-
-#ifdef VKPT_DEVICE_GROUPS
-	// local per-GPU image bindings for SLI
-	VkImage						images_local[NUM_VKPT_IMAGES][VKPT_MAX_GPUS];
-	VkImageView					images_views_local[NUM_VKPT_IMAGES][VKPT_MAX_GPUS];
-#endif
-
-	VkDescriptorSetLayout       desc_set_layout_vertex_buffer;
-	VkDescriptorSet             desc_set_vertex_buffer;
-	
 	BufferResource_t            buf_world;
 	BufferResource_t            buf_primitive_instanced;
 	BufferResource_t            buf_positions_instanced;
 
 	BufferResource_t            buf_light;
 	BufferResource_t            buf_light_staging[MAX_FRAMES_IN_FLIGHT];
-	BufferResource_t            buf_light_stats[NUM_LIGHT_STATS_BUFFERS];
-	BufferResource_t            buf_light_counts_history[LIGHT_COUNT_HISTORY];
 	
 	BufferResource_t            buf_iqm_matrices;
 	BufferResource_t            buf_iqm_matrices_staging[MAX_FRAMES_IN_FLIGHT];
@@ -286,57 +150,15 @@ typedef struct QVK_s {
 	BufferResource_t            buf_tonemap;
 	BufferResource_t            buf_sun_color;
 
-    VkSampler                   tex_sampler, 
-                                tex_sampler_nearest,
-                                tex_sampler_nearest_mipmap_aniso,
-                                tex_sampler_linear_clamp;
-	
 	float                       sintab[256];
 
-	VkImage screenshot_image;
-	VkDeviceMemory screenshot_image_memory;
-	VkDeviceSize screenshot_image_memory_size;
+	struct RITexture screenshot_image; // copy of the last frame on the swapchain
 
 	image_t *raw_image; // "raw" image, for cinematics
 
-#ifdef VKPT_IMAGE_DUMPS
-	// host-visible image for dumping FB data through
-	VkImage dump_image;
-	VkDeviceMemory dump_image_memory;
-	VkDeviceSize dump_image_memory_size;
-#endif
 } QVK_t;
 
 extern QVK_t qvk;
-
-#define LIST_EXTENSIONS_ACCEL_STRUCT \
-	VK_EXTENSION_DO(vkCreateAccelerationStructureKHR) \
-	VK_EXTENSION_DO(vkDestroyAccelerationStructureKHR) \
-	VK_EXTENSION_DO(vkCmdBuildAccelerationStructuresKHR) \
-	VK_EXTENSION_DO(vkCmdCopyAccelerationStructureKHR) \
-	VK_EXTENSION_DO(vkGetAccelerationStructureDeviceAddressKHR) \
-	VK_EXTENSION_DO(vkCmdWriteAccelerationStructuresPropertiesKHR) \
-	VK_EXTENSION_DO(vkGetAccelerationStructureBuildSizesKHR) \
-	VK_EXTENSION_DO(vkGetBufferDeviceAddress) \
-
-#define LIST_EXTENSIONS_RAY_PIPELINE \
-	VK_EXTENSION_DO(vkCreateRayTracingPipelinesKHR) \
-	VK_EXTENSION_DO(vkCmdTraceRaysKHR) \
-	VK_EXTENSION_DO(vkGetRayTracingShaderGroupHandlesKHR) \
-
-#define LIST_EXTENSIONS_DEBUG \
-	VK_EXTENSION_DO(vkDebugMarkerSetObjectNameEXT) \
-
-#define LIST_EXTENSIONS_INSTANCE \
-	VK_EXTENSION_DO(vkCmdBeginDebugUtilsLabelEXT) \
-	VK_EXTENSION_DO(vkCmdEndDebugUtilsLabelEXT)
-
-#define VK_EXTENSION_DO(a) extern PFN_##a q##a;
-LIST_EXTENSIONS_ACCEL_STRUCT
-LIST_EXTENSIONS_RAY_PIPELINE
-LIST_EXTENSIONS_DEBUG
-LIST_EXTENSIONS_INSTANCE
-#undef VK_EXTENSION_DO
 
 #define MAX_SKY_CLUSTERS 1024
 
@@ -345,19 +167,15 @@ typedef mat3 prim_positions_t;
 typedef struct
 {
 	uint8_t* geometry_storage;
-	VkAccelerationStructureGeometryKHR* geometries;
-	VkAccelerationStructureBuildRangeInfoKHR* build_ranges;
+	struct RIAccelGeometryDesc* geometries;
 	uint32_t* prim_counts;
 	uint32_t* prim_offsets;
 	uint32_t num_geometries;
 	uint32_t max_geometries;
-	VkAccelerationStructureBuildSizesInfoKHR build_sizes;
-	VkDeviceSize blas_data_offset;
-	VkAccelerationStructureKHR accel;
-	VkDeviceAddress blas_device_address;
-	VkGeometryInstanceFlagsKHR instance_flags;
+	vkpt_accel_t blas;
+	uint32_t instance_flags; // RIAccelInstanceBits_e
 	uint32_t instance_mask;
-	uint32_t sbt_offset;
+	uint32_t sbt_offset; // the instances' class, SBTO_*
 } model_geometry_t;
 
 typedef struct {
@@ -455,8 +273,6 @@ typedef struct vkpt_refdef_s {
 
 extern vkpt_refdef_t vkpt_refdef;
 
-extern BufferResource_t buf_accel_scratch;
-
 typedef struct sun_light_s {
 	vec3_t direction;
 	vec3_t direction_envmap;
@@ -483,21 +299,13 @@ void create_orthographic_matrix(mat4_t matrix, float xmin, float xmax,
 	PROFILER_DO(PRIMARY_RAYS,               1) \
 	PROFILER_DO(REFLECT_REFRACT_1,          1) \
 	PROFILER_DO(REFLECT_REFRACT_2,          1) \
-	PROFILER_DO(DIRECT_LIGHTING,            1) \
-	PROFILER_DO(INDIRECT_LIGHTING,          1) \
-	PROFILER_DO(INDIRECT_LIGHTING_0,        2) \
-	PROFILER_DO(INDIRECT_LIGHTING_1,        2) \
-	PROFILER_DO(NRD_CONFIDENCE_TRACE,       1) \
-	PROFILER_DO(NRD_CONFIDENCE_FILTER,      1) \
-	PROFILER_DO(NRD_PREPARE,                1) \
-	PROFILER_DO(NRD_DENOISE,                1) \
-	PROFILER_DO(NRD_COMPOSITE,              1) \
-	PROFILER_DO(MGPU_TRANSFERS,             1) \
+	PROFILER_DO(RC_PROBES,                  1) \
+	PROFILER_DO(RC_SCREEN,                  1) \
 	PROFILER_DO(INTERLEAVE,                 1) \
 	PROFILER_DO(ASVGF_TAA,                  2) \
 	PROFILER_DO(BLOOM,                      1) \
 	PROFILER_DO(TONE_MAPPING,               1) \
-	PROFILER_DO(FSR,                        1) \
+	PROFILER_DO(UPSCALE,                    1) \
 	PROFILER_DO(UPDATE_ENVIRONMENT,         1) \
 	PROFILER_DO(GOD_RAYS,                   1) \
 	PROFILER_DO(GOD_RAYS_REFLECT_REFRACT,   1) \
@@ -537,245 +345,193 @@ typedef struct EntityUploadInfo
 	bool weapon_left_handed;
 } EntityUploadInfo;
 
-VkDescriptorSet qvk_get_current_desc_set_textures(void);
 
-VkResult vkpt_profiler_initialize(void);
-VkResult vkpt_profiler_destroy(void);
-VkResult vkpt_profiler_query(VkCommandBuffer cmd_buf, int idx, VKPTProfilerAction action);
-VkResult vkpt_profiler_next_frame(VkCommandBuffer cmd_buf);
+enum RIResult_e vkpt_profiler_initialize(void);
+enum RIResult_e vkpt_profiler_destroy(void);
+enum RIResult_e vkpt_profiler_query(struct RICmd *cmd_buf, int idx, VKPTProfilerAction action);
+enum RIResult_e vkpt_profiler_next_frame(struct RICmd *cmd_buf);
+void vkpt_profiler_end_frame(struct RICmd *cmd_buf);
 void draw_profiler(int enable_asvgf);
 double vkpt_get_profiler_result(int idx);
 
-VkResult vkpt_readback(ReadbackBuffer* dst);
+enum RIResult_e vkpt_readback(ReadbackBuffer* dst);
 
-VkResult vkpt_textures_initialize(void);
-VkResult vkpt_textures_destroy(void);
-VkResult vkpt_textures_end_registration(void);
-VkResult vkpt_textures_upload_envmap(int w, int h, byte *data);
+enum RIResult_e vkpt_textures_initialize(void);
+enum RIResult_e vkpt_textures_destroy(void);
+enum RIResult_e vkpt_textures_end_registration(void);
+enum RIResult_e vkpt_textures_upload_envmap(int w, int h, byte *data);
 void vkpt_textures_destroy_unused(void);
 void vkpt_textures_update_descriptor_set(void);
+// gBindless of slang/Q2Scene.slang: this frame's set, the layout, and a write to every
+// frame's set (the GPU must not be reading the element).
+struct RIBindlessDescriptorSet *vkpt_textures_bindless_set(void);
+struct RIBindlessLayout vkpt_textures_bindless_layout(void);
+void vkpt_textures_write_bindless(uint32_t binding, uint32_t element, struct RIDescriptor descriptor);
+struct RISampler *vkpt_textures_sampler(int which); // Q2_SAMPLER_*
+// The storage view behind IMG_<name> this frame, by its binding in LIST_IMAGES / LIST_IMAGES_A_B.
+struct RITextureView *vkpt_frame_image_storage_view(int binding);
 image_t *vkpt_fake_emissive_texture(image_t *image, int bright_threshold_int);
 void vkpt_extract_emissive_texture_info(image_t *image);
 void vkpt_textures_prefetch(void);
 void vkpt_invalidate_texture_descriptors(void);
 void vkpt_init_light_textures(void);
 
-VkCommandBuffer vkpt_begin_command_buffer(cmd_buf_group_t* group);
+struct RICmd *vkpt_begin_command_buffer(cmd_buf_group_t* group);
 void vkpt_free_command_buffers(cmd_buf_group_t* group);
 void vkpt_reset_command_buffers(cmd_buf_group_t* group);
-void vkpt_wait_idle(VkQueue queue, cmd_buf_group_t* group);
+void vkpt_wait_idle(struct RIQueue *queue, cmd_buf_group_t* group);
 
+// Ends the command buffer and submits it.
 void vkpt_submit_command_buffer(
-	VkCommandBuffer cmd_buf,
-	VkQueue queue,
-	uint32_t execute_device_mask,
-	int wait_semaphore_count,
-	VkSemaphore* wait_semaphores,
-	VkPipelineStageFlags* wait_stages,
-	uint32_t* wait_device_indices,
-	int signal_semaphore_count,
-	VkSemaphore* signal_semaphores,
-	uint32_t* signal_device_indices,
-	VkFence fence);
+	struct RICmd *cmd_buf,
+	struct RIQueue *queue,
+	uint32_t wait_count,
+	const struct RITimelineOp *waits,
+	uint32_t signal_count,
+	const struct RITimelineOp *signals);
 
 void vkpt_submit_command_buffer_simple(
-	VkCommandBuffer cmd_buf,
-	VkQueue queue,
-	bool all_gpus);
+	struct RICmd *cmd_buf,
+	struct RIQueue *queue);
 
-
-#define ALL_GPUS (-1)
-void set_current_gpu(VkCommandBuffer cmd_buf, int gpu_index);
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-VkResult allocate_gpu_memory(VkMemoryRequirements mem_req, VkDeviceMemory* pMemory);
 #ifdef __cplusplus
 }
 #endif
 
-#ifdef VKPT_DEVICE_GROUPS
-void vkpt_mgpu_global_barrier(VkCommandBuffer cmd_buf);
 
-void
-vkpt_mgpu_image_copy(VkCommandBuffer cmd_buf,
-					int src_image_index,
-					int dst_image_index,
-					int src_gpu_index,
-					int dst_gpu_index,
-					VkOffset2D src_offset,
-					VkOffset2D dst_offset,
-					VkExtent2D size);
-#endif
+enum RIResult_e vkpt_draw_initialize(void);
+enum RIResult_e vkpt_draw_destroy(void);
+enum RIResult_e vkpt_draw_destroy_pipelines(void);
+enum RIResult_e vkpt_draw_create_pipelines(void);
+void vkpt_draw_submit_stretch_pics(struct RICmd *cmd_buf);
+void vkpt_final_blit(struct RICmd *cmd_buf, unsigned int image_index, vkpt_extent_t extent, bool filtered, bool warped);
+enum RIResult_e vkpt_draw_clear_stretch_pics(void);
 
-void
-vkpt_image_copy(VkCommandBuffer cmd_buf,
-					int src_image_index,
-					int dst_image_index,
-					VkOffset2D src_offset,
-					VkOffset2D dst_offset,
-					VkExtent2D size);
-
-VkResult vkpt_draw_initialize(void);
-VkResult vkpt_draw_destroy(void);
-VkResult vkpt_draw_destroy_pipelines(void);
-VkResult vkpt_draw_create_pipelines(void);
-VkResult vkpt_draw_submit_stretch_pics(VkCommandBuffer cmd_buf);
-VkResult vkpt_final_blit(VkCommandBuffer cmd_buf, unsigned int image_index, VkExtent2D extent, bool filtered, bool warped);
-VkResult vkpt_draw_clear_stretch_pics(void);
-
-VkResult vkpt_uniform_buffer_create(void);
-VkResult vkpt_uniform_buffer_destroy(void);
-VkResult vkpt_uniform_buffer_upload_to_staging(void);
-void vkpt_uniform_buffer_copy_from_staging(VkCommandBuffer command_buffer);
+enum RIResult_e vkpt_uniform_buffer_create(void);
+enum RIResult_e vkpt_uniform_buffer_destroy(void);
+enum RIResult_e vkpt_uniform_buffer_upload_to_staging(void);
+void vkpt_uniform_buffer_copy_from_staging(struct RICmd *command_buffer);
+// The buffers the shaders read: a QVKUniformBuffer_t and an InstanceBuffer.
+BufferResource_t *vkpt_uniform_buffer_get(void);
+BufferResource_t *vkpt_instance_buffer_get(void);
 
 void vkpt_init_model_geometry(model_geometry_t* info, uint32_t max_geometries);
 void vkpt_destroy_model_geometry(model_geometry_t* info);
 void vkpt_append_model_geometry(model_geometry_t* info, uint32_t num_prims, uint32_t prim_offset, const char* model_name);
-VkResult vkpt_vertex_buffer_create(void);
-VkResult vkpt_vertex_buffer_destroy(void);
+enum RIResult_e vkpt_vertex_buffer_create(void);
+enum RIResult_e vkpt_vertex_buffer_destroy(void);
 void vkpt_vertex_buffer_ensure_primbuf_size(uint32_t prim_count);
-VkResult vkpt_vertex_buffer_upload_bsp_mesh(bsp_mesh_t* bsp_mesh);
+enum RIResult_e vkpt_vertex_buffer_upload_bsp_mesh(bsp_mesh_t* bsp_mesh);
 void vkpt_vertex_buffer_cleanup_bsp_mesh(bsp_mesh_t *bsp_mesh);
-VkResult vkpt_vertex_buffer_create_pipelines(void);
-VkResult vkpt_vertex_buffer_destroy_pipelines(void);
-VkResult vkpt_instance_geometry(VkCommandBuffer cmd_buf, uint32_t num_instances, bool update_world_animations);
+enum RIResult_e vkpt_vertex_buffer_create_pipelines(void);
+enum RIResult_e vkpt_vertex_buffer_destroy_pipelines(void);
+enum RIResult_e vkpt_instance_geometry(struct RICmd *cmd_buf, uint32_t num_instances, bool update_world_animations);
 void vkpt_vertex_buffer_invalidate_static_model_vbos(int material_index);
-VkResult vkpt_vertex_buffer_upload_models(void);
+enum RIResult_e vkpt_vertex_buffer_upload_models(void);
 void vkpt_light_buffer_reset_counts(void);
-VkResult vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp_t* bsp, int num_model_lights, light_poly_t* transformed_model_lights, const float* sky_radiance);
-VkResult vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf);
-VkResult vkpt_light_buffers_create(bsp_mesh_t *bsp_mesh);
-VkResult vkpt_light_buffers_destroy(void);
+enum RIResult_e vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp_t* bsp, int num_model_lights, light_poly_t* transformed_model_lights, const float* sky_radiance);
+enum RIResult_e vkpt_light_buffer_upload_staging(struct RICmd *cmd_buf);
 bool vkpt_model_is_static(const model_t* model);
 const model_vbo_t* vkpt_get_model_vbo(const model_t* model);
 
-VkResult vkpt_iqm_matrix_buffer_upload_staging(VkCommandBuffer cmd_buf);
+enum RIResult_e vkpt_iqm_matrix_buffer_upload_staging(struct RICmd *cmd_buf);
 
 typedef struct {
-	VkImage image;
-	VkImageView image_view;
-	VkDeviceMemory image_mem;
-
-#ifdef VKPT_DEVICE_GROUPS
-	// local per-GPU image bindings for SLI
-	VkImage image_local[VKPT_MAX_GPUS];
-	VkImageView image_view_local[VKPT_MAX_GPUS];
-#endif
+	struct RITexture texture;
+	struct RITextureView view;
 } vkpt_lazy_image_t;
 
-VkResult vkpt_load_shader_modules(void);
-VkResult vkpt_destroy_shader_modules(void);
-VkResult vkpt_create_images(void);
-// Fill a "lazy" image with actual Vulkan resources
-VkResult vkpt_prepare_lazy_image(vkpt_lazy_image_t *lazy_image, int w, int h, VkFormat format, const char *descr);
-VkResult vkpt_destroy_images(void);
+enum RIResult_e vkpt_create_images(void);
+// Fill a "lazy" image with actual GPU resources
+enum RIResult_e vkpt_prepare_lazy_image(vkpt_lazy_image_t *lazy_image, int w, int h, uint32_t format, const char *descr);
+enum RIResult_e vkpt_destroy_images(void);
 // Destroy resources associated with a "lazy" image
-VkResult vkpt_destroy_lazy_image(vkpt_lazy_image_t *lazy_image);
+/* A texture that is filled once from `data` (every layer, or depth slice, tightly
+ * packed) and then sampled. Waits for the upload; free it with vkpt_destroy_lazy_image. */
+enum RIResult_e vkpt_create_sampled_image(vkpt_lazy_image_t *image, const struct RITextureDesc *desc,
+	enum RITextureViewType_e view_type, uint32_t bytes_per_pixel, const void *data, const char *name);
+enum RIResult_e vkpt_destroy_lazy_image(vkpt_lazy_image_t *lazy_image);
 
-#ifdef CONFIG_VKPT_NRD
-#ifdef __cplusplus
-// These are defined in nrd_integration.cpp and called from C.
-extern "C" {
-#endif
-VkResult vkpt_nrd_initialize(void);
-VkResult vkpt_nrd_recreate(void);
-VkResult vkpt_nrd_destroy(void);
-VkResult vkpt_nrd_denoise(VkCommandBuffer cmd_buf, float frame_time, bool reset_history);
-bool vkpt_nrd_available(void);
-bool vkpt_nrd_history_valid(void);
-const char *vkpt_nrd_get_error(void);
-#ifdef __cplusplus
-}
-#endif
-VkResult vkpt_nrd_pipeline_initialize(void);
-VkResult vkpt_nrd_pipeline_destroy(void);
-VkResult vkpt_nrd_create_pipelines(void);
-VkResult vkpt_nrd_destroy_pipelines(void);
-VkResult vkpt_pt_trace_nrd_confidence(VkCommandBuffer cmd_buf);
-VkResult vkpt_nrd_filter_confidence(VkCommandBuffer cmd_buf);
-VkResult vkpt_nrd_prepare(VkCommandBuffer cmd_buf);
-VkResult vkpt_nrd_composite(VkCommandBuffer cmd_buf);
-#else
-static inline VkResult vkpt_nrd_initialize(void) { return VK_SUCCESS; }
-static inline VkResult vkpt_nrd_recreate(void) { return VK_SUCCESS; }
-static inline VkResult vkpt_nrd_destroy(void) { return VK_SUCCESS; }
-static inline VkResult vkpt_nrd_denoise(VkCommandBuffer, float, bool) { return VK_SUCCESS; }
-static inline bool vkpt_nrd_available(void) { return false; }
-static inline bool vkpt_nrd_history_valid(void) { return false; }
-static inline const char *vkpt_nrd_get_error(void) { return "NRD support is not enabled"; }
-#endif
-
-VkResult vkpt_pt_init(void);
-VkResult vkpt_pt_destroy(void);
-VkResult vkpt_pt_create_pipelines(void);
-VkResult vkpt_pt_destroy_pipelines(void);
+enum RIResult_e vkpt_pt_init(void);
+// tlas_index is TLAS_INDEX_GEOMETRY or TLAS_INDEX_EFFECTS. The handle changes
+// whenever the TLAS is rebuilt larger, so fetch it every frame.
+// NULL before the first frame.
+struct RIAccelStructure* vkpt_pt_get_tlas(int tlas_index, int frame_index);
+enum RIResult_e vkpt_pt_destroy(void);
+enum RIResult_e vkpt_pt_create_pipelines(void);
+enum RIResult_e vkpt_pt_destroy_pipelines(void);
 
 void vkpt_pt_reset_instances(void);
 void vkpt_pt_instance_model_blas(const model_geometry_t* geom, const mat4 transform, uint32_t buffer_idx, int model_instance_index, uint32_t override_instance_mask);
 
-VkResult vkpt_pt_create_toplevel(VkCommandBuffer cmd_buf, int idx, const EntityUploadInfo* upload_info, bool weapon_left_handed);
-VkResult vkpt_pt_trace_primary_rays(VkCommandBuffer cmd_buf);
-VkResult vkpt_pt_trace_reflections(VkCommandBuffer cmd_buf, int bounce);
-VkResult vkpt_pt_trace_lighting(VkCommandBuffer cmd_buf, float num_bounce_rays);
-VkResult vkpt_pt_update_descripter_set_bindings(int idx);
-VkResult vkpt_pt_create_all_dynamic(VkCommandBuffer cmd_buf, int idx, const EntityUploadInfo* upload_info);
+enum RIResult_e vkpt_pt_create_toplevel(struct RICmd *cmd_buf, int idx, const EntityUploadInfo* upload_info, bool weapon_left_handed);
+enum RIResult_e vkpt_pt_trace_primary_rays(struct RICmd *cmd_buf);
+enum RIResult_e vkpt_pt_trace_reflections(struct RICmd *cmd_buf, int bounce);
+enum RIResult_e vkpt_pt_create_all_dynamic(struct RICmd *cmd_buf, int idx, const EntityUploadInfo* upload_info);
 
-VkResult vkpt_asvgf_initialize(void);
-VkResult vkpt_asvgf_destroy(void);
-VkResult vkpt_asvgf_create_pipelines(void);
-VkResult vkpt_asvgf_destroy_pipelines(void);
-VkResult vkpt_compositing(VkCommandBuffer cmd_buf);
-VkResult vkpt_interleave(VkCommandBuffer cmd_buf);
-VkResult vkpt_taa(VkCommandBuffer cmd_buf);
+enum RIResult_e vkpt_asvgf_create_pipelines(void);
+enum RIResult_e vkpt_asvgf_destroy_pipelines(void);
+enum RIResult_e vkpt_compositing(struct RICmd *cmd_buf);
+enum RIResult_e vkpt_interleave(struct RICmd *cmd_buf);
+enum RIResult_e vkpt_taa(struct RICmd *cmd_buf);
 
-/* FSR3 is owned by the FSR3 module.  It is deliberately exposed as a
- * renderer-facing upscaler contract so the frame graph does not know about
- * FidelityFX context or resource details.  The jitter call must return the
- * current FSR3 phase/offset for the active render/display extents.  Dispatch
- * must adapt renderer images, record FSR3 into cmd_buf, and write the result
- * to VKPT_IMG_TAA_OUTPUT before bloom and tone mapping. */
-void vkpt_fsr3_init_cvars(void);
-VkResult vkpt_fsr3_initialize(void);
-VkResult vkpt_fsr3_recreate(void);
-VkResult vkpt_fsr3_destroy(void);
-bool vkpt_fsr3_is_enabled(void);
-bool vkpt_fsr3_is_requested(void);
-bool vkpt_fsr3_get_jitter(float *x, float *y);
-void vkpt_fsr3_reset(void);
-VkResult vkpt_fsr3_dispatch(VkCommandBuffer cmd_buf, float frame_time, bool reset);
+/* Temporal upscaling (upscale.c): the host side of ri/upscale, which holds
+ * the MetalFX provider. vkpt_upscaler_negotiate prepares the
+ * provider for a display extent and returns the render extent it owns.
+ * Dispatch hands the interleaved frame to the provider and writes the result
+ * to VKPT_IMG_TAA_OUTPUT before bloom and tone mapping; on failure it latches
+ * the provider off and the caller resolves with TAA. */
+void vkpt_upscaler_init_cvars(void);
+void vkpt_upscaler_shutdown_cvars(void);
+enum RIResult_e vkpt_upscaler_initialize(void);
+enum RIResult_e vkpt_upscaler_destroy(void);
+bool vkpt_upscaler_negotiate(vkpt_extent_t display, vkpt_extent_t *render);
+bool vkpt_upscaler_is_enabled(void);
+bool vkpt_upscaler_is_requested(void);
+bool vkpt_upscaler_get_jitter(float *x, float *y);
+float vkpt_upscaler_mip_bias(void);
+void vkpt_upscaler_reset(void);
+void vkpt_upscaler_clear_failure(void);
+enum RIResult_e vkpt_upscaler_dispatch(struct RICmd *cmd_buf, float frame_time, bool reset);
 
-VkResult vkpt_bloom_initialize(void);
-VkResult vkpt_bloom_destroy(void);
-VkResult vkpt_bloom_create_pipelines(void);
-VkResult vkpt_bloom_destroy_pipelines(void);
+enum RIResult_e vkpt_bloom_initialize(void);
+enum RIResult_e vkpt_bloom_create_pipelines(void);
+enum RIResult_e vkpt_bloom_destroy_pipelines(void);
 void vkpt_bloom_reset(void);
 void vkpt_bloom_update(QVKUniformBuffer_t * ubo, float frame_time, bool under_water, bool menu_mode);
-VkResult vkpt_bloom_record_cmd_buffer(VkCommandBuffer cmd_buf);
+enum RIResult_e vkpt_bloom_record_cmd_buffer(struct RICmd *cmd_buf);
 
-VkResult vkpt_tone_mapping_initialize(void);
-VkResult vkpt_tone_mapping_destroy(void);
-VkResult vkpt_tone_mapping_create_pipelines(void);
-VkResult vkpt_tone_mapping_reset(VkCommandBuffer cmd_buf);
-VkResult vkpt_tone_mapping_destroy_pipelines(void);
-VkResult vkpt_tone_mapping_record_cmd_buffer(VkCommandBuffer cmd_buf, float frame_time);
+enum RIResult_e vkpt_tone_mapping_create_pipelines(void);
+enum RIResult_e vkpt_tone_mapping_reset(struct RICmd *cmd_buf);
+enum RIResult_e vkpt_tone_mapping_destroy_pipelines(void);
+enum RIResult_e vkpt_tone_mapping_record_cmd_buffer(struct RICmd *cmd_buf, float frame_time);
 void vkpt_tone_mapping_request_reset(void);
 void vkpt_tone_mapping_draw_debug(void);
 
-VkResult vkpt_shadow_map_initialize(void);
-VkResult vkpt_shadow_map_destroy(void);
-VkResult vkpt_shadow_map_create_pipelines(void);
-VkResult vkpt_shadow_map_destroy_pipelines(void);
-VkResult vkpt_shadow_map_render(VkCommandBuffer cmd_buf, float* view_projection_matrix,
+enum RIResult_e vkpt_shadow_map_initialize(void);
+/* A depth-only rendering scope over one layer of a D32 texture, cleared to 1, for
+ * vkpt_shadow_map_draw. `texture` must be in the depth write state. */
+void vkpt_shadow_map_begin(struct RICmd *cmd_buf, struct RITextureView *target, uint32_t size);
+void vkpt_shadow_map_draw(struct RICmd *cmd_buf, const float *mvp, const BufferResource_t *vertices, size_t vertex_offset,
+	const BufferResource_t *indices, uint32_t first, uint32_t count);
+void vkpt_shadow_map_end(struct RICmd *cmd_buf);
+void vkpt_shadow_map_barrier(struct RICmd *cmd_buf, struct RITexture *texture, uint32_t before, uint32_t after);
+enum RIResult_e vkpt_shadow_map_destroy(void);
+enum RIResult_e vkpt_shadow_map_create_pipelines(void);
+enum RIResult_e vkpt_shadow_map_destroy_pipelines(void);
+enum RIResult_e vkpt_shadow_map_render(struct RICmd *cmd_buf, float* view_projection_matrix,
 	uint32_t static_offset, uint32_t num_static_verts,
 	uint32_t dynamic_offset, uint32_t num_dynamic_verts,
 	uint32_t transparent_offset, uint32_t num_transparent_verts);
-VkImageView vkpt_shadow_map_get_view(void);
+struct RITextureView *vkpt_shadow_map_get_view(void);
 void vkpt_shadow_map_setup(const sun_light_t* light, const float* bbox_min, const float* bbox_max,
 	float* VP, float* depth_scale, bool random_sampling);
 void vkpt_shadow_map_reset_instances(void);
-void vkpt_shadow_map_add_instance(const float* model_matrix, VkBuffer buffer, size_t vertex_offset, uint32_t prim_count);
+void vkpt_shadow_map_add_instance(const float* model_matrix, const BufferResource_t* buffer, size_t vertex_offset, uint32_t prim_count);
 
 int load_img(const char *name, image_t *image);
 // Transparency module API
@@ -783,7 +539,7 @@ int load_img(const char *name, image_t *image);
 bool initialize_transparency(void);
 void destroy_transparency(void);
 
-void update_transparency(VkCommandBuffer command_buffer, const float* view_matrix,
+void update_transparency(struct RICmd *command_buffer, const float* view_matrix,
 	const particle_t* particles, int particle_num, const entity_t* entities, int entity_num);
 
 typedef enum {
@@ -806,24 +562,22 @@ void vkpt_get_beam_aabb_buffer(
 	uint64_t* aabb_offset,
 	uint32_t* num_aabbs);
 
-VkBufferView get_transparency_particle_color_buffer_view(void);
-VkBufferView get_transparency_beam_color_buffer_view(void);
-VkBufferView get_transparency_sprite_info_buffer_view(void);
-VkBufferView get_transparency_beam_intersect_buffer_view(void);
+BufferResource_t* vkpt_get_particle_color_buffer(void); // vec4 each
+BufferResource_t* vkpt_get_beam_color_buffer(void);     // vec4 each
+BufferResource_t* vkpt_get_beam_intersect_buffer(void); // 3 uvec4 each
+BufferResource_t* vkpt_get_sprite_info_buffer(void);    // uvec2 each
 void get_transparency_counts(int* particle_num, int* beam_num, int* sprite_num);
 void vkpt_build_beam_lights(light_poly_t* light_list, int* num_lights, int max_lights, bsp_t *bsp, entity_t* entities, int num_entites, float adapted_luminance);
 bool vkpt_build_cylinder_light(light_poly_t* light_list, int* num_lights, int max_lights, bsp_t *bsp, vec3_t begin, vec3_t end, vec3_t color, float radius);
 bool get_triangle_off_center(const float* positions, float* center, float* anti_center, float offset);
 
-VkResult vkpt_initialize_god_rays(void);
-VkResult vkpt_destroy_god_rays(void);
-VkResult vkpt_god_rays_create_pipelines(void);
-VkResult vkpt_god_rays_destroy_pipelines(void);
-VkResult vkpt_god_rays_update_images(void);
-VkResult vkpt_god_rays_noop(void);
+enum RIResult_e vkpt_initialize_god_rays(void);
+enum RIResult_e vkpt_destroy_god_rays(void);
+enum RIResult_e vkpt_god_rays_create_pipelines(void);
+enum RIResult_e vkpt_god_rays_destroy_pipelines(void);
 bool vkpt_god_rays_enabled(const sun_light_t* sun_light);
-void vkpt_record_god_rays_trace_command_buffer(VkCommandBuffer command_buffer, int pass);
-void vkpt_record_god_rays_filter_command_buffer(VkCommandBuffer command_buffer);
+void vkpt_record_god_rays_trace_command_buffer(struct RICmd *command_buffer, int pass);
+void vkpt_record_god_rays_filter_command_buffer(struct RICmd *command_buffer);
 void vkpt_god_rays_prepare_ubo(
 	QVKUniformBuffer_t * ubo, 
 	const aabb_t* world_aabb,
@@ -834,7 +588,7 @@ void vkpt_god_rays_prepare_ubo(
 
 void vkpt_freecam_reset(void);
 void vkpt_freecam_update(float frame_time);
-void vkpt_reset_accumulation(void);
+void vkpt_reset_history(void);
 
 typedef struct maliasframe_s {
     vec3_t  scale;
@@ -875,25 +629,18 @@ typedef struct {
 // Performance marker debug labels
 extern const char *perf_marker_labels[NUM_PROFILER_ENTRIES];
 
-static inline void begin_perf_marker(VkCommandBuffer command_buffer, int index)
+static inline void begin_perf_marker(struct RICmd *command_buffer, int index)
 {
-	_VK(vkpt_profiler_query(command_buffer, index, PROFILER_START));
+	RI_CHECK(vkpt_profiler_query(command_buffer, index, PROFILER_START));
 
-	const VkDebugUtilsLabelEXT label = {
-		.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
-		.pLabelName = perf_marker_labels[index]
-	};
-
-	if (qvkCmdBeginDebugUtilsLabelEXT != NULL)
-		qvkCmdBeginDebugUtilsLabelEXT(command_buffer, &label);
+	ri_cmd_begin_label(command_buffer, perf_marker_labels[index]);
 }
 
-static inline void end_perf_marker(VkCommandBuffer command_buffer, int index)
+static inline void end_perf_marker(struct RICmd *command_buffer, int index)
 {
-	if (qvkCmdEndDebugUtilsLabelEXT != NULL)
-		qvkCmdEndDebugUtilsLabelEXT(command_buffer);
+	ri_cmd_end_label(command_buffer);
 
-	_VK(vkpt_profiler_query(command_buffer, index, PROFILER_STOP));
+	RI_CHECK(vkpt_profiler_query(command_buffer, index, PROFILER_STOP));
 }
 
 #define BEGIN_PERF_MARKER(command_buffer, name)  begin_perf_marker(command_buffer, name)
@@ -932,12 +679,12 @@ void MOD_Reference_RTX(model_t *model);
 bool vkpt_debugdraw_supported(void);
 void vkpt_debugdraw_addtext(const vec3_t origin, const vec3_t angles, const char *text, float size, uint32_t color, uint32_t time, bool depth_test);
 bool vkpt_debugdraw_have(void);
-void vkpt_debugdraw_draw(VkCommandBuffer cmd_buf);
-VkResult vkpt_debugdraw_create(void);
-VkResult vkpt_debugdraw_create_pipelines(void);
+void vkpt_debugdraw_draw(struct RICmd *cmd_buf);
+enum RIResult_e vkpt_debugdraw_create(void);
+enum RIResult_e vkpt_debugdraw_create_pipelines(void);
 void vkpt_debugdraw_prepare(void);
-VkImageView vpkt_debugdraw_imageview(void);
-VkResult vkpt_debugdraw_destroy(void);
-VkResult vkpt_debugdraw_destroy_pipelines(void);
+struct RITextureView *vpkt_debugdraw_imageview(void);
+enum RIResult_e vkpt_debugdraw_destroy(void);
+enum RIResult_e vkpt_debugdraw_destroy_pipelines(void);
 
 #endif  /*__VKPT_H__*/

@@ -20,7 +20,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "vkpt.h"
 #include "vk_util.h"
 #include "refresh/images.h"
-#include "device_memory_allocator.h"
+#include "ri_device.h"
+#include "ri_program_helpers.h"
+#include "ri_vk.h"
+#include "slang/Q2SceneBindings.h"
 
 #include <assert.h>
 
@@ -32,16 +35,19 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #define MAX_RBUFFERS 16
 
+// A material texture. The views are empty when the texture is.
+typedef struct {
+	struct RITexture     texture;
+	struct RITextureView view;
+	struct RITextureView view_mip0; // storage view, only of normal maps
+} gpu_texture_t;
+
 typedef struct UnusedResources
 {
-	VkImage         images[MAX_RIMAGES];
-	VkImageView     image_views[MAX_RIMAGES];
-	VkImageView     image_views_mip0[MAX_RIMAGES];
-	DeviceMemory    image_memory[MAX_RIMAGES];
-	uint32_t        image_num;
-	VkBuffer        buffers[MAX_RBUFFERS];
-	VkDeviceMemory  buffer_memory[MAX_RBUFFERS];
-	uint32_t        buffer_num;
+	gpu_texture_t    textures[MAX_RIMAGES];
+	uint32_t         texture_num;
+	BufferResource_t buffers[MAX_RBUFFERS];
+	uint32_t         buffer_num;
 } UnusedResources;
 
 #define DESTROY_LATENCY (MAX_FRAMES_IN_FLIGHT * 4)
@@ -53,38 +59,24 @@ typedef struct TextureSystem
 
 static TextureSystem texture_system = { 0 };
 
-static VkImage          tex_images     [MAX_RIMAGES] = { 0 };
-static VkImageView      tex_image_views[MAX_RIMAGES] = { 0 };
-static VkImageView      tex_image_views_mip0[MAX_RIMAGES] = { 0 };
-static VkDeviceMemory   mem_blue_noise, mem_envmap;
-static VkImage          img_blue_noise;
-static VkImageView      imv_blue_noise;
-static VkImage          img_envmap;
-static VkImageView      imv_envmap;
-static VkDescriptorPool desc_pool_textures;
+static gpu_texture_t tex_images[MAX_RIMAGES];
+static gpu_texture_t tex_blue_noise;
+static gpu_texture_t tex_envmap;
+static gpu_texture_t tex_invalid; // stands in for every texture that is not there
 
-static VkImage          tex_invalid_texture_image = VK_NULL_HANDLE;
-static VkImageView      tex_invalid_texture_image_view = VK_NULL_HANDLE;
-static DeviceMemory     tex_invalid_texture_image_memory = { 0 };
+static struct RISampler samplers[Q2_NUM_SAMPLERS]; // by Q2_SAMPLER_*
 
-static VkDeviceMemory mem_images[NUM_VKPT_IMAGES];
+// The scene's descriptors, gBindless in slang/Q2Scene.slang. There is one set per
+// frame in flight: a set is only written while its frame is not on the GPU. As
+// there are two of them, each also always sees the same half of the _A/_B images.
+typedef char compile_time_check_two_sets[(MAX_FRAMES_IN_FLIGHT == 2) * 2 - 1];
+static struct RIBindlessDescriptorSet bindless_sets[MAX_FRAMES_IN_FLIGHT];
+static bool bindless_sets_created;
+static BufferResource_t buf_texture_samplers[MAX_FRAMES_IN_FLIGHT]; // Q2_SAMPLER_* of each texture
 
-static DeviceMemory            tex_image_memory[MAX_RIMAGES] = { 0 };
-static VkBindImageMemoryInfo   tex_bind_image_info[MAX_RIMAGES] = { 0 };
-static DeviceMemoryAllocator*  tex_device_memory_allocator = NULL;
 
-// Resources for the normal map normalization pass that runs on texture upload
-static VkDescriptorSetLayout   normalize_desc_set_layout = NULL;
-static VkPipelineLayout        normalize_pipeline_layout = NULL;
-static VkPipeline              normalize_pipeline = NULL;
-static VkDescriptorSet         normalize_descriptor_sets[MAX_FRAMES_IN_FLIGHT] = { NULL };
-
-// Array for tracking when the textures have been uploaded.
-// On frame N (which is modulo MAX_FRAMES_IN_FLIGHT), a texture is uploaded, and that writes N into this array.
-// At the same time, its storage image descriptor is created in normalize_descriptor_sets[N], and the texture
-// is normalized using the normalize_pipeline. When vkpt_textures_end_registration() runs on the next frame
-// with the same N, it sees the texture again, and deletes its descriptor from that descriptor set.
-static uint32_t                tex_upload_frames[MAX_RIMAGES] = { 0 };
+// Normalizes normal maps when they are uploaded
+static struct RIProgram normalize_program;
 
 static int image_loading_dirty_flag = 0;
 static uint8_t descriptor_set_dirty_flags[MAX_FRAMES_IN_FLIGHT] = { 0 }; // initialized in vkpt_textures_initialize
@@ -126,31 +118,43 @@ void vkpt_invalidate_texture_descriptors()
 		descriptor_set_dirty_flags[index] = 1;
 }
 
+struct RIBindlessDescriptorSet *vkpt_textures_bindless_set(void)
+{
+	return &bindless_sets[qvk.frame_counter % MAX_FRAMES_IN_FLIGHT];
+}
+
+struct RIBindlessLayout vkpt_textures_bindless_layout(void)
+{
+	return ri_bindless_descriptor_set_layout(&bindless_sets[0]);
+}
+
+void vkpt_textures_write_bindless(uint32_t binding, uint32_t element, struct RIDescriptor descriptor)
+{
+	assert(bindless_sets_created);
+	const struct RIBindlessWriteBinding write = { binding, element, descriptor };
+	for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+		ri_bindless_descriptor_set_write_descriptors(&bindless_sets[i], vkpt_ri_device(), &write, 1, NULL);
+}
+
+static void destroy_gpu_texture(gpu_texture_t *texture)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+	ri_texture_view_dispose(&texture->view, dev);
+	ri_texture_view_dispose(&texture->view_mip0, dev);
+	ri_texture_dispose(&texture->texture, dev);
+	memset(texture, 0, sizeof(*texture));
+}
+
 static void textures_destroy_unused_set(uint32_t set_index)
 {
 	UnusedResources* unused_resources = texture_system.unused_resources + set_index;
 
-	for (uint32_t i = 0; i < unused_resources->image_num; i++)
-	{
-		if (unused_resources->image_views[i] != VK_NULL_HANDLE)
-			vkDestroyImageView(qvk.device, unused_resources->image_views[i], NULL);
-
-		if (unused_resources->image_views_mip0[i] != VK_NULL_HANDLE)
-			vkDestroyImageView(qvk.device, unused_resources->image_views_mip0[i], NULL);
-
-		if(unused_resources->images[i] != VK_NULL_HANDLE)
-		vkDestroyImage(qvk.device, unused_resources->images[i], NULL);
-
-		if(unused_resources->image_memory[i].memory != VK_NULL_HANDLE)
-		free_device_memory(tex_device_memory_allocator, &unused_resources->image_memory[i]);
-	}
-	unused_resources->image_num = 0;
+	for (uint32_t i = 0; i < unused_resources->texture_num; i++)
+		destroy_gpu_texture(&unused_resources->textures[i]);
+	unused_resources->texture_num = 0;
 
 	for (uint32_t i = 0; i < unused_resources->buffer_num; i++)
-	{
-		vkDestroyBuffer(qvk.device, unused_resources->buffers[i], NULL);
-		vkFreeMemory(qvk.device, unused_resources->buffer_memory[i], NULL);
-	}
+		buffer_destroy(&unused_resources->buffers[i]);
 	unused_resources->buffer_num = 0;
 }
 
@@ -159,350 +163,204 @@ void vkpt_textures_destroy_unused()
 	textures_destroy_unused_set((qvk.frame_counter) % DESTROY_LATENCY);
 }
 
-static void
-destroy_envmap(void)
+// Schedules a material texture for destruction once no frame uses it any more.
+static void retire_texture(uint32_t index)
 {
-	if (imv_envmap != VK_NULL_HANDLE) {
-		vkDestroyImageView(qvk.device, imv_envmap, NULL);
-		imv_envmap = NULL;
+	if (ri_texture_is_empty(&tex_images[index].texture))
+		return;
+
+	const uint32_t frame_index = (qvk.frame_counter + MAX_FRAMES_IN_FLIGHT + 1) % DESTROY_LATENCY;
+	UnusedResources* unused_resources = texture_system.unused_resources + frame_index;
+
+	if (unused_resources->texture_num == MAX_RIMAGES)
+	{
+		vkpt_ri_wait_idle();
+		textures_destroy_unused_set(frame_index);
 	}
-	if (img_envmap != VK_NULL_HANDLE) {
-		vkDestroyImage(qvk.device, img_envmap, NULL);
-		img_envmap = NULL;
-	}
-	if (mem_envmap != VK_NULL_HANDLE) {
-		vkFreeMemory(qvk.device, mem_envmap, NULL);
-		mem_envmap = VK_NULL_HANDLE;
-	}
+
+	unused_resources->textures[unused_resources->texture_num++] = tex_images[index];
+	memset(&tex_images[index], 0, sizeof(tex_images[index]));
+
+	vkpt_invalidate_texture_descriptors();
 }
 
-VkResult
+/* Creates a texture that is uploaded once and then sampled, with a view of all of it. */
+static bool
+create_sampled_texture(struct RITexture *texture, struct RITextureView *texture_view,
+	const struct RITextureDesc *desc, enum RITextureViewType_e view_type, const char *name)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+
+	*texture = ri_texture_create(dev, desc, 0);
+	if (ri_texture_is_empty(texture))
+		return false;
+	ri_texture_set_debug_object_name(texture, dev, name);
+
+	const struct RITextureViewDesc view = {
+		.viewType = view_type,
+		.format   = desc->format,
+		.mipNum   = max(desc->mipNum, 1),
+		.layerNum = max(desc->layerNum, 1),
+	};
+	*texture_view = ri_texture_view_create(dev, texture, &view, 0);
+	return !ri_texture_view_is_empty(texture_view);
+}
+
+/* Fills every layer of `texture` from a tightly packed host copy, and waits for it. */
+static void
+upload_layers(struct RITexture *texture, uint32_t width, uint32_t height, uint32_t depth, uint32_t layers,
+	uint32_t bytes_per_pixel, BufferResource_t *staging)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(texture,
+		RI_RESOURCE_STATE_UNDEFINED, RI_RESOURCE_STATE_COPY_DST, 0, 0));
+	for (uint32_t layer = 0; layer < layers; layer++)
+	{
+		const struct RIBufferTextureCopyDesc copy = {
+			.bufferOffset = (RIDeviceSize)width * height * depth * bytes_per_pixel * layer,
+			.bufferRowLength = width, .bufferImageHeight = height,
+			.bytesPerRow = width * bytes_per_pixel, .bytesPerImage = width * height * bytes_per_pixel,
+			.arrayLayer = layer,
+			.width = width, .height = height, .depth = depth,
+		};
+		ri_cmd_copy_buffer_to_texture(cmd_buf, dev, &staging->ri, texture, &copy);
+	}
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(texture,
+		RI_RESOURCE_STATE_COPY_DST, RI_RESOURCE_STATE_SHADER_RESOURCE, 0, 0));
+
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
+	ri_queue_wait_idle(qvk.queue_graphics, dev);
+}
+
+enum RIResult_e vkpt_create_sampled_image(vkpt_lazy_image_t *image, const struct RITextureDesc *desc,
+	enum RITextureViewType_e view_type, uint32_t bytes_per_pixel, const void *data, const char *name)
+{
+	const uint32_t depth = max(desc->depth, 1), layers = max(desc->layerNum, 1);
+	const size_t size = (size_t)desc->width * desc->height * depth * layers * bytes_per_pixel;
+
+	if (!create_sampled_texture(&image->texture, &image->view, desc, view_type, name))
+		return RI_FAIL;
+
+	BufferResource_t staging;
+	RI_CHECK(buffer_create(&staging, size, RI_BUFFER_USAGE_TRANSFER_SRC, RI_MEMORY_HOST_UPLOAD));
+	memcpy(buffer_map(&staging), data, size);
+	buffer_unmap(&staging);
+	upload_layers(&image->texture, desc->width, desc->height, depth, layers, bytes_per_pixel, &staging);
+	buffer_destroy(&staging);
+
+	return RI_SUCCESS;
+}
+
+enum RIResult_e
 vkpt_textures_upload_envmap(int w, int h, byte *data)
 {
-	vkDeviceWaitIdle(qvk.device);
-
-	destroy_envmap();
-	
+	struct RIDevice *dev = vkpt_ri_device();
 	const int num_images = 6;
-	size_t img_size = w * h * 4;
+	const size_t size = (size_t)w * h * 4 * num_images;
 
-	BufferResource_t buf_img_upload;
-	buffer_create(&buf_img_upload, img_size * num_images, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	vkpt_ri_wait_idle();
+	destroy_gpu_texture(&tex_envmap);
 
-	byte *envmap = (byte *) buffer_map(&buf_img_upload);
-	memcpy(envmap, data, img_size * num_images);
-	buffer_unmap(&buf_img_upload);
-	envmap = NULL;
-
-	VkImageCreateInfo img_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.extent = {
-			.width  = w,
-			.height = h,
-			.depth  = 1,
-		},
-		.imageType             = VK_IMAGE_TYPE_2D,
-		.format                = VK_FORMAT_R8G8B8A8_UNORM,
-		.mipLevels             = 1,
-		.arrayLayers           = num_images,
-		.samples               = VK_SAMPLE_COUNT_1_BIT,
-		.tiling                = VK_IMAGE_TILING_OPTIMAL,
-		.usage                 = VK_IMAGE_USAGE_STORAGE_BIT
-		                       | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-		                       | VK_IMAGE_USAGE_SAMPLED_BIT,
-		.flags                 = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-		.sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
-		.queueFamilyIndexCount = qvk.queue_idx_graphics,
-		.initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED,
+	const struct RITextureDesc desc = {
+		.type = RI_TEXTURE_2D, .format = RI_FORMAT_RGBA8_UNORM,
+		.width = w, .height = h, .depth = 1, .mipNum = 1, .layerNum = num_images,
+		.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_TRANSFER_DST,
+		.flags = RI_TEXTURE_FLAG_CUBE_COMPATIBLE,
 	};
+	if (!create_sampled_texture(&tex_envmap.texture, &tex_envmap.view, &desc, RI_VIEWTYPE_SHADER_RESOURCE_CUBE, "envmap"))
+		return RI_FAIL;
 
-	_VK(vkCreateImage(qvk.device, &img_info, NULL, &img_envmap));
-	ATTACH_LABEL_VARIABLE(img_envmap, IMAGE);
+	BufferResource_t staging;
+	RI_CHECK(buffer_create(&staging, size, RI_BUFFER_USAGE_TRANSFER_SRC, RI_MEMORY_HOST_UPLOAD));
+	memcpy(buffer_map(&staging), data, size);
+	buffer_unmap(&staging);
+	upload_layers(&tex_envmap.texture, w, h, 1, num_images, 4, &staging);
+	buffer_destroy(&staging);
 
-	VkMemoryRequirements mem_req;
-	vkGetImageMemoryRequirements(qvk.device, img_envmap, &mem_req);
-	assert(mem_req.size >= buf_img_upload.size);
+	vkpt_textures_write_bindless(Q2_BLOCK_ENVMAP, 0,
+		ri_descriptor_sampled_image(dev, &tex_envmap.view, RI_RESOURCE_STATE_SHADER_RESOURCE));
 
-	_VK(allocate_gpu_memory(mem_req, &mem_envmap));
-
-	_VK(vkBindImageMemory(qvk.device, img_envmap, mem_envmap, 0));
-
-	VkImageViewCreateInfo img_view_info = {
-		.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.viewType   = VK_IMAGE_VIEW_TYPE_CUBE,
-		.format     = VK_FORMAT_R8G8B8A8_UNORM,
-		.image      = img_envmap,
-		.subresourceRange = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = 0,
-			.layerCount     = num_images,
-		},
-		.components     = {
-			VK_COMPONENT_SWIZZLE_R,
-			VK_COMPONENT_SWIZZLE_G,
-			VK_COMPONENT_SWIZZLE_B,
-			VK_COMPONENT_SWIZZLE_A,
-		},
-	};
-	_VK(vkCreateImageView(qvk.device, &img_view_info, NULL, &imv_envmap));
-	ATTACH_LABEL_VARIABLE(imv_envmap, IMAGE_VIEW);
-
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	for(int layer = 0; layer < num_images; layer++) {
-
-		VkImageSubresourceRange subresource_range = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = layer,
-			.layerCount     = 1,
-		};
-
-		IMAGE_BARRIER(cmd_buf,
-				.image            = img_envmap,
-				.subresourceRange = subresource_range,
-				.srcAccessMask    = 0,
-				.dstAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-				.oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-		);
-
-		VkBufferImageCopy cpy_info = {
-			.bufferOffset = img_size * layer,
-			.imageSubresource = { 
-				.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-				.mipLevel       = 0,
-				.baseArrayLayer = layer,
-				.layerCount     = 1,
-			},
-			.imageOffset    = { 0, 0, 0 },
-			.imageExtent    = { w, h, 1 }
-		};
-		vkCmdCopyBufferToImage(cmd_buf, buf_img_upload.buffer, img_envmap,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy_info);
-
-
-		IMAGE_BARRIER(cmd_buf,
-				.image            = img_envmap,
-				.subresourceRange = subresource_range,
-				.srcAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-				.dstAccessMask    = VK_ACCESS_SHADER_READ_BIT,
-				.oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				.newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		);
-	}
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-	{
-	VkDescriptorImageInfo desc_img_info = {
-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		.imageView   = imv_envmap,
-		.sampler     = qvk.tex_sampler,
-	};
-
-	VkWriteDescriptorSet s = {
-		.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet          = qvk.desc_set_textures_even,
-		.dstBinding      = BINDING_OFFSET_ENVMAP,
-		.dstArrayElement = 0,
-		.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		.descriptorCount = 1,
-		.pImageInfo      = &desc_img_info,
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	s.dstSet = qvk.desc_set_textures_odd;
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-	}
-
-	vkQueueWaitIdle(qvk.queue_graphics);
-
-	buffer_destroy(&buf_img_upload);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-static VkResult
-load_blue_noise(void)
+/* The blue noise textures as an array of single-channel layers. False when a file is missing. */
+static bool
+read_blue_noise(uint16_t *layers)
 {
-	const int num_images = NUM_BLUE_NOISE_TEX / 4;
-	const int res = BLUE_NOISE_RES;
-	size_t img_size = res * res;
-	size_t total_size = img_size * sizeof(uint16_t);
+	const size_t img_size = BLUE_NOISE_RES * BLUE_NOISE_RES;
 
-	BufferResource_t buf_img_upload;
-	buffer_create(&buf_img_upload, total_size * NUM_BLUE_NOISE_TEX, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	for (int i = 0; i < NUM_BLUE_NOISE_TEX / 4; i++) {
+		int w = 0, h = 0, n;
+		char name[MAX_QPATH];
+		byte* filedata = NULL;
+		uint16_t *data = NULL;
 
-	uint16_t *bn_tex = (uint16_t *) buffer_map(&buf_img_upload);
-
-	for(int i = 0; i < num_images; i++) {
-		int w, h, n;
-		char buf[1024];
-
-		snprintf(buf, sizeof buf, "blue_noise/%d_%d/HDR_RGBA_%04d.png", res, res, i);
-
-		byte* filedata = 0;
-		uint16_t *data = 0;
-		int filelen = FS_LoadFile(buf, (void**)&filedata);
-
+		Q_snprintf(name, sizeof(name), "blue_noise/%d_%d/HDR_RGBA_%04d.png", BLUE_NOISE_RES, BLUE_NOISE_RES, i);
+		int filelen = FS_LoadFile(name, (void**)&filedata);
 		if (filedata) {
-			data = stbi_load_16_from_memory(filedata, (int)filelen, &w, &h, &n, 4);
+			data = stbi_load_16_from_memory(filedata, filelen, &w, &h, &n, 4);
 			Z_Free(filedata);
 		}
-
-		if(!data) {
-			Com_EPrintf("error loading blue noise tex %s\n", buf);
-			buffer_unmap(&buf_img_upload);
-			buffer_destroy(&buf_img_upload);
-			return VK_ERROR_INITIALIZATION_FAILED;
+		if (!data || w != BLUE_NOISE_RES || h != BLUE_NOISE_RES) {
+			Com_WPrintf("Could not load the blue noise texture %s\n", name);
+			stbi_image_free(data);
+			return false;
 		}
 
 		/* loaded images are RGBA, want to upload as texture array though */
-		for(int k = 0; k < 4; k++) {
-			for(int j = 0; j < img_size; j++)
-				bn_tex[(i * 4 + k) * img_size + j] = data[j * 4 + k];
-		}
+		for (int k = 0; k < 4; k++)
+			for (size_t j = 0; j < img_size; j++)
+				layers[(i * 4 + k) * img_size + j] = data[j * 4 + k];
 
 		stbi_image_free(data);
 	}
-	buffer_unmap(&buf_img_upload);
-	bn_tex = NULL;
+	return true;
+}
 
-	VkImageCreateInfo img_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.extent = {
-			.width  = BLUE_NOISE_RES,
-			.height = BLUE_NOISE_RES,
-			.depth  = 1,
-		},
-		.imageType             = VK_IMAGE_TYPE_2D,
-		.format                = VK_FORMAT_R16_UNORM,
-		.mipLevels             = 1,
-		.arrayLayers           = NUM_BLUE_NOISE_TEX,
-		.samples               = VK_SAMPLE_COUNT_1_BIT,
-		.tiling                = VK_IMAGE_TILING_OPTIMAL,
-		.usage                 = VK_IMAGE_USAGE_STORAGE_BIT
-		                       | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-		                       | VK_IMAGE_USAGE_SAMPLED_BIT,
-		.sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
-		.queueFamilyIndexCount = qvk.queue_idx_graphics,
-		.initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
+static enum RIResult_e
+load_blue_noise(void)
+{
+	const size_t num_texels = (size_t)BLUE_NOISE_RES * BLUE_NOISE_RES * NUM_BLUE_NOISE_TEX;
 
-	_VK(vkCreateImage(qvk.device, &img_info, NULL, &img_blue_noise));
-	ATTACH_LABEL_VARIABLE(img_blue_noise, IMAGE);
+	BufferResource_t staging;
+	RI_CHECK(buffer_create(&staging, num_texels * sizeof(uint16_t), RI_BUFFER_USAGE_TRANSFER_SRC,
+		RI_MEMORY_HOST_UPLOAD));
 
-	VkMemoryRequirements mem_req;
-	vkGetImageMemoryRequirements(qvk.device, img_blue_noise, &mem_req);
-	assert(mem_req.size >= buf_img_upload.size);
-
-	_VK(allocate_gpu_memory(mem_req, &mem_blue_noise));
-
-	_VK(vkBindImageMemory(qvk.device, img_blue_noise, mem_blue_noise, 0));
-
-	VkImageViewCreateInfo img_view_info = {
-		.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.viewType   = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-		.format     = VK_FORMAT_R16_UNORM,
-		.image      = img_blue_noise,
-		.subresourceRange = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = 0,
-			.layerCount     = NUM_BLUE_NOISE_TEX,
-		},
-		.components     = {
-			VK_COMPONENT_SWIZZLE_R,
-			VK_COMPONENT_SWIZZLE_R,
-			VK_COMPONENT_SWIZZLE_R,
-			VK_COMPONENT_SWIZZLE_R,
-		},
-	};
-	_VK(vkCreateImageView(qvk.device, &img_view_info, NULL, &imv_blue_noise));
-	ATTACH_LABEL_VARIABLE(imv_blue_noise, IMAGE_VIEW);
-
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	for(int layer = 0; layer < NUM_BLUE_NOISE_TEX; layer++) {
-
-		VkImageSubresourceRange subresource_range = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = layer,
-			.layerCount     = 1,
-		};
-
-		IMAGE_BARRIER(cmd_buf,
-				.image            = img_blue_noise,
-				.subresourceRange = subresource_range,
-				.srcAccessMask    = 0,
-				.dstAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-				.oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-		);
-
-		VkBufferImageCopy cpy_info = {
-			.bufferOffset = total_size * layer,
-			.imageSubresource = { 
-				.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-				.mipLevel       = 0,
-				.baseArrayLayer = layer,
-				.layerCount     = 1,
-			},
-			.imageOffset    = { 0, 0, 0 },
-			.imageExtent    = { BLUE_NOISE_RES, BLUE_NOISE_RES, 1 }
-		};
-		vkCmdCopyBufferToImage(cmd_buf, buf_img_upload.buffer, img_blue_noise,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy_info);
-
-
-		IMAGE_BARRIER(cmd_buf,
-				.image            = img_blue_noise,
-				.subresourceRange = subresource_range,
-				.srcAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-				.dstAccessMask    = VK_ACCESS_SHADER_READ_BIT,
-				.oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				.newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		);
+	uint16_t *layers = buffer_map(&staging);
+	if (!read_blue_noise(layers)) {
+		/* The renderer works with any noise, it only looks worse. */
+		Com_WPrintf("Using white noise instead: the image will be noisier. "
+			"Install blue_noise.pkz from the Q2RTX release into baseq2.\n");
+		uint32_t state = 0x9e3779b9u;
+		for (size_t i = 0; i < num_texels; i++) {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			layers[i] = (uint16_t)(state >> 16);
+		}
 	}
+	buffer_unmap(&staging);
 
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-	
-	VkDescriptorImageInfo desc_img_info = {
-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		.imageView   = imv_blue_noise,
-		.sampler     = qvk.tex_sampler,
+	const struct RITextureDesc desc = {
+		.type = RI_TEXTURE_2D, .format = RI_FORMAT_R16_UNORM,
+		.width = BLUE_NOISE_RES, .height = BLUE_NOISE_RES, .depth = 1,
+		.mipNum = 1, .layerNum = NUM_BLUE_NOISE_TEX,
+		.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_TRANSFER_DST,
 	};
+	const bool created = create_sampled_texture(&tex_blue_noise.texture, &tex_blue_noise.view, &desc,
+		RI_VIEWTYPE_SHADER_RESOURCE_2D_ARRAY, "blue noise");
+	if (created)
+		upload_layers(&tex_blue_noise.texture, BLUE_NOISE_RES, BLUE_NOISE_RES, 1, NUM_BLUE_NOISE_TEX, sizeof(uint16_t), &staging);
+	buffer_destroy(&staging);
+	if (!created)
+		return RI_FAIL;
 
-	VkWriteDescriptorSet s = {
-		.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet          = qvk.desc_set_textures_even,
-		.dstBinding      = BINDING_OFFSET_BLUE_NOISE,
-		.dstArrayElement = 0,
-		.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		.descriptorCount = 1,
-		.pImageInfo      = &desc_img_info,
-	};
+	vkpt_textures_write_bindless(Q2_BLOCK_BLUE_NOISE, 0,
+		ri_descriptor_sampled_image(vkpt_ri_device(), &tex_blue_noise.view, RI_RESOURCE_STATE_SHADER_RESOURCE));
 
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	s.dstSet = qvk.desc_set_textures_odd;
-	vkUpdateDescriptorSets(qvk.device, 1, &s, 0, NULL);
-
-	vkQueueWaitIdle(qvk.queue_graphics);
-
-	buffer_destroy(&buf_img_upload);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
 static int
@@ -963,27 +821,7 @@ IMG_Unload_RTX(image_t *image)
 		Z_Free(image->pix_data);
 	image->pix_data = NULL;
 
-	const uint32_t index = image - r_images;
-
-	if (tex_images[index])
-	{
-		const uint32_t frame_index = (qvk.frame_counter + MAX_FRAMES_IN_FLIGHT + 1) % DESTROY_LATENCY;
-		UnusedResources* unused_resources = texture_system.unused_resources + frame_index;
-
-		const uint32_t unused_index = unused_resources->image_num++;
-
-		unused_resources->images[unused_index] = tex_images[index];
-		unused_resources->image_memory[unused_index] = tex_image_memory[index];
-		unused_resources->image_views[unused_index] = tex_image_views[index];
-		unused_resources->image_views_mip0[unused_index] = tex_image_views_mip0[index];
-
-		tex_images[index] = VK_NULL_HANDLE;
-		tex_image_views[index] = VK_NULL_HANDLE;
-		tex_image_views_mip0[index] = VK_NULL_HANDLE;
-		tex_upload_frames[index] = 0;
-
-		vkpt_invalidate_texture_descriptors();
-	}
+	retire_texture(image - r_images);
 }
 
 void IMG_ReloadAll(void)
@@ -1039,21 +877,9 @@ void IMG_ReloadAll(void)
 
             image->last_modified = last_modifed; // reset time stamp because load_img doesn't
 
-            // destroy Vk ressources to force vkpt_textures_end_registration
-            // to recreate them next time a frame is drawn
-            if (tex_image_views[i]) {
-                vkDestroyImageView(qvk.device, tex_image_views[i], NULL);
-                tex_image_views[i] = VK_NULL_HANDLE;
-            }
-            if (tex_image_views_mip0[i]) {
-                vkDestroyImageView(qvk.device, tex_image_views_mip0[i], NULL);
-                tex_image_views_mip0[i] = VK_NULL_HANDLE;
-            }
-            if (tex_images[i]) {
-                vkDestroyImage(qvk.device, tex_images[i], NULL);
-                tex_images[i] = VK_NULL_HANDLE;
-                free_device_memory(tex_device_memory_allocator, &tex_image_memory[i]);
-            }
+            // let go of the GPU texture, so that vkpt_textures_end_registration
+            // makes a new one the next time a frame is drawn
+            retire_texture(i);
             ++reloaded;
             Com_Printf("Reloaded '%s'\n", image->name);
         }
@@ -1063,854 +889,346 @@ void IMG_ReloadAll(void)
     Com_Printf("Reloaded %d textures\n", reloaded);
 }
 
-void create_invalid_texture(void)
+static bool create_invalid_texture(void)
 {
-	const VkImageCreateInfo image_create_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.imageType = VK_IMAGE_TYPE_2D,
-		.format = VK_FORMAT_R8G8B8A8_UNORM,
-		.extent = { 1, 1, 1 },
-		.mipLevels = 1,
-		.arrayLayers = 1,
-		.samples = VK_SAMPLE_COUNT_1_BIT,
-		.tiling = VK_IMAGE_TILING_OPTIMAL,
-		.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+	const struct RITextureDesc desc = {
+		.type = RI_TEXTURE_2D, .format = RI_FORMAT_RGBA8_UNORM,
+		.width = 1, .height = 1, .depth = 1, .mipNum = 1, .layerNum = 1,
+		.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_TRANSFER_DST,
 	};
-	_VK(vkCreateImage(qvk.device, &image_create_info, NULL, &tex_invalid_texture_image));
+	if (!create_sampled_texture(&tex_invalid.texture, &tex_invalid.view, &desc, RI_VIEWTYPE_SHADER_RESOURCE_2D, "invalid texture"))
+		return false;
 
-	VkMemoryRequirements memory_requirements;
-	vkGetImageMemoryRequirements(qvk.device, tex_invalid_texture_image, &memory_requirements);
-
-	tex_invalid_texture_image_memory.alignment = memory_requirements.alignment;
-	tex_invalid_texture_image_memory.size = memory_requirements.size;
-	tex_invalid_texture_image_memory.memory_type = get_memory_type(memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-	allocate_device_memory(tex_device_memory_allocator, &tex_invalid_texture_image_memory);
-
-	_VK(vkBindImageMemory(qvk.device, tex_invalid_texture_image, tex_invalid_texture_image_memory.memory,
-		tex_invalid_texture_image_memory.memory_offset));
-
-	const VkImageSubresourceRange subresource_range = {
-		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		.levelCount = 1,
-		.layerCount = 1
-	};
-
-	const VkImageViewCreateInfo image_view_create_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.image = tex_invalid_texture_image,
-		.viewType = VK_IMAGE_VIEW_TYPE_2D,
-		.format = image_create_info.format,
-		.subresourceRange = subresource_range
-	};
-
-	_VK(vkCreateImageView(qvk.device, &image_view_create_info, NULL, &tex_invalid_texture_image_view));
-
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = tex_invalid_texture_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-	);
-
-	const VkClearColorValue color = {
-		.float32[0] = 1.0f,
-		.float32[1] = 0.0f,
-		.float32[2] = 1.0f,
-		.float32[3] = 1.0f
-	};
-	const VkImageSubresourceRange range = subresource_range;
-	vkCmdClearColorImage(cmd_buf, tex_invalid_texture_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = tex_invalid_texture_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-	);
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-	vkQueueWaitIdle(qvk.queue_graphics);
+	static const byte magenta[4] = { 255, 0, 255, 255 };
+	BufferResource_t staging;
+	if (buffer_create(&staging, sizeof(magenta), RI_BUFFER_USAGE_TRANSFER_SRC, RI_MEMORY_HOST_UPLOAD) != RI_SUCCESS)
+		return false;
+	memcpy(buffer_map(&staging), magenta, sizeof(magenta));
+	buffer_unmap(&staging);
+	upload_layers(&tex_invalid.texture, 1, 1, 1, 1, 4, &staging);
+	buffer_destroy(&staging);
+	return true;
 }
 
-void destroy_invalid_texture(void)
+static bool create_samplers(void)
 {
-	vkDestroyImage(qvk.device, tex_invalid_texture_image, NULL);
-	vkDestroyImageView(qvk.device, tex_invalid_texture_image_view, NULL);
-	free_device_memory(tex_device_memory_allocator, &tex_invalid_texture_image_memory);
-}
-
-static void normalize_write_descriptor(uint32_t frame, uint32_t index, VkImageView image_view)
-{
-	VkDescriptorImageInfo image_info = {
-		.imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-		.imageView = image_view
+	const struct RISamplerDesc descs[Q2_NUM_SAMPLERS] = {
+		[Q2_SAMPLER_LINEAR_REPEAT] = {
+			.minFilter = RI_SAMPLER_FILTER_LINEAR, .magFilter = RI_SAMPLER_FILTER_LINEAR,
+			.mipFilter = RI_SAMPLER_FILTER_LINEAR, .maxAnisotropy = 16,
+		},
+		[Q2_SAMPLER_NEAREST] = { .maxLod = 0.25f }, // base level only
+		[Q2_SAMPLER_NEAREST_MIPMAP_ANISO] = {
+			.minFilter = RI_SAMPLER_FILTER_LINEAR, .magFilter = RI_SAMPLER_FILTER_NEAREST,
+			.mipFilter = RI_SAMPLER_FILTER_LINEAR, .maxAnisotropy = 16,
+		},
+		[Q2_SAMPLER_LINEAR_CLAMP] = { // base level only
+			.minFilter = RI_SAMPLER_FILTER_LINEAR, .magFilter = RI_SAMPLER_FILTER_LINEAR,
+			.addressU = RI_SAMPLER_ADDRESS_CLAMP_TO_EDGE, .addressV = RI_SAMPLER_ADDRESS_CLAMP_TO_EDGE,
+			.addressW = RI_SAMPLER_ADDRESS_CLAMP_TO_EDGE, .maxLod = 0.25f,
+		},
 	};
 
-	VkWriteDescriptorSet write_info = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = normalize_descriptor_sets[frame],
-		.dstBinding = 0,
-		.dstArrayElement = index,
-		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		.descriptorCount = 1,
-		.pImageInfo = &image_info
-	};
-
-	vkUpdateDescriptorSets(qvk.device, 1, &write_info, 0, NULL);
-}
-
-static void normalize_init(void)
-{
-	VkDescriptorSetLayoutBinding binding = {
-		.binding = 0,
-		.descriptorCount = MAX_RIMAGES,
-		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
-	};
-
-	VkDescriptorSetLayoutCreateInfo dsl_info = {
-		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &binding
-	};
-
-	_VK(vkCreateDescriptorSetLayout(qvk.device, &dsl_info, NULL, &normalize_desc_set_layout));
-
-	VkPushConstantRange push_range = {
-		.size = sizeof(uint32_t),
-		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
-	};
-
-	VkPipelineLayoutCreateInfo pl_info = {
-		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-		.setLayoutCount = 1,
-		.pSetLayouts = &normalize_desc_set_layout,
-		.pushConstantRangeCount = 1,
-		.pPushConstantRanges = &push_range
-	};
-
-	_VK(vkCreatePipelineLayout(qvk.device, &pl_info, NULL, &normalize_pipeline_layout));
-
-	VkComputePipelineCreateInfo pipeline_info = {
-		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-		.layout = normalize_pipeline_layout,
-		.stage = SHADER_STAGE(QVK_MOD_NORMALIZE_NORMAL_MAP_COMP, VK_SHADER_STAGE_COMPUTE_BIT)
-	};
-
-	_VK(vkCreateComputePipelines(qvk.device, NULL, 1, &pipeline_info, NULL, &normalize_pipeline));
-
-	VkDescriptorSetAllocateInfo alloc_info = {
-		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-		.descriptorPool = desc_pool_textures,
-		.descriptorSetCount = 1,
-		.pSetLayouts = &normalize_desc_set_layout
-	};
-
-	for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
+	for (int i = 0; i < Q2_NUM_SAMPLERS; i++)
 	{
-		_VK(vkAllocateDescriptorSets(qvk.device, &alloc_info, &normalize_descriptor_sets[frame]));
-		ATTACH_LABEL_VARIABLE(normalize_descriptor_sets[frame], DESCRIPTOR_SET);
-
-		for (int i = 0; i < MAX_RIMAGES; i++)
-		{
-			normalize_write_descriptor(frame, i, tex_invalid_texture_image_view);
-		}
+		samplers[i] = ri_sampler_create(vkpt_ri_device(), &descs[i]);
+		if (ri_sampler_is_empty(&samplers[i]))
+			return false;
 	}
+
+	return true;
 }
 
-static void normalize_destroy(void)
+struct RISampler *vkpt_textures_sampler(int which)
 {
-	vkDestroyPipeline(qvk.device, normalize_pipeline, NULL);
-	normalize_pipeline = NULL;
-
-	vkDestroyPipelineLayout(qvk.device, normalize_pipeline_layout, NULL);
-	normalize_pipeline_layout = NULL;
-
-	vkDestroyDescriptorSetLayout(qvk.device, normalize_desc_set_layout, NULL);
-	normalize_desc_set_layout = NULL;
-	
-	memset(normalize_descriptor_sets, 0, sizeof(normalize_descriptor_sets));
+	return &samplers[which];
 }
 
-VkResult
+/* The sets of gBindless, numbered as slang/Q2SceneBindings.h says. */
+static enum RIResult_e create_bindless_sets(void)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+	struct RIBindlessRange ranges[Q2_BLOCK_NUM_BINDINGS];
+
+	for (uint32_t i = 0; i < Q2_BLOCK_NUM_BINDINGS; i++)
+		ranges[i] = (struct RIBindlessRange) { RI_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 };
+	ranges[Q2_BLOCK_TEXTURES].count = MAX_RIMAGES;
+	ranges[Q2_BLOCK_SAMPLERS] = (struct RIBindlessRange) { RI_DESCRIPTOR_TYPE_SAMPLER, Q2_NUM_SAMPLERS };
+	ranges[Q2_BLOCK_TEXTURE_SAMPLERS].type = RI_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	ranges[Q2_BLOCK_PRIMITIVES] = (struct RIBindlessRange) { RI_DESCRIPTOR_TYPE_STORAGE_BUFFER, Q2_NUM_PRIMITIVE_BUFFERS };
+
+	for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+	{
+		ri_bindless_descriptor_set_initialize_ranges(&bindless_sets[i], dev, ranges, LENGTH(ranges));
+
+		const size_t size = MAX_RIMAGES * sizeof(uint32_t);
+		RI_CHECK(buffer_create(&buf_texture_samplers[i], size, VKPT_BUFFER_USAGE_STORAGE,
+			RI_MEMORY_HOST_UPLOAD));
+		buffer_attach_name(&buf_texture_samplers[i], "texture samplers");
+		memset(buffer_map(&buf_texture_samplers[i]), 0, size);
+		buffer_unmap(&buf_texture_samplers[i]);
+
+		const struct RIBindlessWriteBinding write = { Q2_BLOCK_TEXTURE_SAMPLERS, 0,
+			ri_descriptor_storage_buffer(dev, &buf_texture_samplers[i].ri, 0, size, sizeof(uint32_t), false, true) };
+		ri_bindless_descriptor_set_write_descriptors(&bindless_sets[i], dev, &write, 1, NULL);
+	}
+
+	bindless_sets_created = true;
+	for (uint32_t i = 0; i < Q2_NUM_SAMPLERS; i++)
+		vkpt_textures_write_bindless(Q2_BLOCK_SAMPLERS, i, ri_descriptor_sampler(dev, &samplers[i]));
+
+	return RI_SUCCESS;
+}
+
+enum RIResult_e
 vkpt_textures_initialize()
 {
 	vkpt_invalidate_texture_descriptors();
 	memset(&texture_system, 0, sizeof(texture_system));
 
-	tex_device_memory_allocator = create_device_memory_allocator(qvk.device, "texture device memory");
+	if (!create_samplers() || !create_invalid_texture())
+		return RI_FAIL;
 
-	create_invalid_texture();
+	RI_CHECK(create_bindless_sets());
 
-	VkSamplerCreateInfo sampler_info = {
-		.sType                   = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter               = VK_FILTER_LINEAR,
-		.minFilter               = VK_FILTER_LINEAR,
-		.addressModeU            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.addressModeV            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.addressModeW            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.anisotropyEnable        = VK_TRUE,
-		.maxAnisotropy           = 16,
-		.borderColor             = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-		.unnormalizedCoordinates = VK_FALSE,
-		.mipmapMode              = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-		.minLod                  = 0.0f,
-		.maxLod                  = 128.0f,
-	};
-	_VK(vkCreateSampler(qvk.device, &sampler_info, NULL, &qvk.tex_sampler));
-	ATTACH_LABEL_VARIABLE(qvk.tex_sampler, SAMPLER);
+	ri_load_slang_compute(vkpt_ri_device(), &normalize_program, "normalizeNormalMap", "normalizeNormalMap", NULL, 0);
 
-	VkSamplerCreateInfo sampler_nearest_info = {
-		.sType                   = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter               = VK_FILTER_NEAREST,
-		.minFilter               = VK_FILTER_NEAREST,
-		.addressModeU            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.addressModeV            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.addressModeW            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.anisotropyEnable        = VK_FALSE,
-		.maxAnisotropy           = 16,
-		.borderColor             = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-		.unnormalizedCoordinates = VK_FALSE,
-		.mipmapMode              = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-	};
-	_VK(vkCreateSampler(qvk.device, &sampler_nearest_info, NULL, &qvk.tex_sampler_nearest));
-	ATTACH_LABEL_VARIABLE(qvk.tex_sampler_nearest, SAMPLER);
-
-	VkSamplerCreateInfo sampler_nearest_mipmap_aniso_info = {
-		.sType                   = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter               = VK_FILTER_NEAREST,
-		.minFilter               = VK_FILTER_LINEAR,
-		.addressModeU            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.addressModeV            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.addressModeW            = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-		.anisotropyEnable        = VK_TRUE,
-		.maxAnisotropy           = 16,
-		.borderColor             = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-		.unnormalizedCoordinates = VK_FALSE,
-		.mipmapMode              = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-		.minLod                  = 0.0f,
-		.maxLod                  = 128.0f,
-	};
-	_VK(vkCreateSampler(qvk.device, &sampler_nearest_mipmap_aniso_info, NULL, &qvk.tex_sampler_nearest_mipmap_aniso));
-	ATTACH_LABEL_VARIABLE(qvk.tex_sampler_nearest_mipmap_aniso, SAMPLER);
-
-	VkSamplerCreateInfo sampler_linear_clamp_info = {
-		.sType                   = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter               = VK_FILTER_LINEAR,
-		.minFilter               = VK_FILTER_LINEAR,
-		.addressModeU            = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.addressModeV            = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.addressModeW            = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.anisotropyEnable        = VK_FALSE,
-		.maxAnisotropy           = 16,
-		.borderColor             = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-		.unnormalizedCoordinates = VK_FALSE,
-		.mipmapMode              = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-	};
-	_VK(vkCreateSampler(qvk.device, &sampler_linear_clamp_info, NULL, &qvk.tex_sampler_linear_clamp));
-	ATTACH_LABEL_VARIABLE(qvk.tex_sampler_linear_clamp, SAMPLER);
-
-	VkDescriptorSetLayoutBinding layout_bindings[] = {
-		{
-			.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = MAX_RIMAGES,
-			.binding         = 0,
-			.stageFlags      = VK_SHADER_STAGE_ALL,
-		},
-#define IMG_DO(_name, _binding, ...) \
-		{ \
-			.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, \
-			.descriptorCount = 1, \
-			.binding         = BINDING_OFFSET_IMAGES + _binding, \
-			.stageFlags      = VK_SHADER_STAGE_ALL, \
-		},
-	LIST_IMAGES
-	LIST_IMAGES_A_B
-#undef IMG_DO
-#define IMG_DO(_name, _binding, ...) \
-		{ \
-			.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, \
-			.descriptorCount = 1, \
-			.binding         = BINDING_OFFSET_TEXTURES + _binding, \
-			.stageFlags      = VK_SHADER_STAGE_ALL, \
-		},
-	LIST_IMAGES
-	LIST_IMAGES_A_B
-#undef IMG_DO
-		{
-			.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding         = BINDING_OFFSET_BLUE_NOISE,
-			.stageFlags      = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding         = BINDING_OFFSET_ENVMAP,
-			.stageFlags      = VK_SHADER_STAGE_ALL,
-		},
-        {
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 1,
-            .binding = BINDING_OFFSET_PHYSICAL_SKY,
-            .stageFlags = VK_SHADER_STAGE_ALL,
-        },
-        {
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            .descriptorCount = 1,
-            .binding = BINDING_OFFSET_PHYSICAL_SKY_IMG,
-            .stageFlags = VK_SHADER_STAGE_ALL,
-        },
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_SKY_TRANSMITTANCE,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_SKY_SCATTERING,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_SKY_IRRADIANCE,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_SKY_CLOUDS,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_TERRAIN_ALBEDO,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_TERRAIN_NORMALS,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_TERRAIN_DEPTH,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		},
-		{
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.binding = BINDING_OFFSET_TERRAIN_SHADOWMAP,
-			.stageFlags = VK_SHADER_STAGE_ALL,
-		}
-	};
-
-	VkDescriptorSetLayoutCreateInfo layout_info = {
-		.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = LENGTH(layout_bindings),
-		.pBindings    = layout_bindings,
-	};
-
-	_VK(vkCreateDescriptorSetLayout(qvk.device, &layout_info, NULL, &qvk.desc_set_layout_textures));
-	ATTACH_LABEL_VARIABLE(qvk.desc_set_layout_textures, DESCRIPTOR_SET_LAYOUT);
-
-	VkDescriptorPoolSize pool_sizes[] = {
-		{
-			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = MAX_FRAMES_IN_FLIGHT * (MAX_RIMAGES + 2 * NUM_VKPT_IMAGES) + 128,
-		},
-		{
-			.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			.descriptorCount = MAX_FRAMES_IN_FLIGHT * MAX_RIMAGES
-		}
-	};
-
-	VkDescriptorPoolCreateInfo pool_info = {
-		.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.poolSizeCount = LENGTH(pool_sizes),
-		.pPoolSizes    = pool_sizes,
-		.maxSets       = MAX_FRAMES_IN_FLIGHT * 2,
-	};
-
-	_VK(vkCreateDescriptorPool(qvk.device, &pool_info, NULL, &desc_pool_textures));
-	ATTACH_LABEL_VARIABLE(desc_pool_textures, DESCRIPTOR_POOL);
-	
-	VkDescriptorSetAllocateInfo descriptor_set_alloc_info = {
-		.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-		.descriptorPool     = desc_pool_textures,
-		.descriptorSetCount = 1,
-		.pSetLayouts        = &qvk.desc_set_layout_textures,
-	};
-
-	_VK(vkAllocateDescriptorSets(qvk.device, &descriptor_set_alloc_info, &qvk.desc_set_textures_even));
-	_VK(vkAllocateDescriptorSets(qvk.device, &descriptor_set_alloc_info, &qvk.desc_set_textures_odd));
-
-	ATTACH_LABEL_VARIABLE(qvk.desc_set_textures_even, DESCRIPTOR_SET);
-	ATTACH_LABEL_VARIABLE(qvk.desc_set_textures_odd, DESCRIPTOR_SET);
-	
-	normalize_init();
-
-	if(load_blue_noise() != VK_SUCCESS)
-		return VK_ERROR_INITIALIZATION_FAILED;
+	if(load_blue_noise() != RI_SUCCESS)
+		return RI_FAIL;
 
 	LOG_FUNC();
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-static void
-destroy_tex_images(void)
-{
-	for(int i = 0; i < MAX_RIMAGES; i++) {
-		if(tex_image_views[i]) {
-			vkDestroyImageView(qvk.device, tex_image_views[i], NULL);
-			tex_image_views[i] = VK_NULL_HANDLE;
-		}
-		if (tex_image_views_mip0[i]) {
-			vkDestroyImageView(qvk.device, tex_image_views_mip0[i], NULL);
-			tex_image_views_mip0[i] = VK_NULL_HANDLE;
-		}
-		if(tex_images[i]) {
-			vkDestroyImage(qvk.device, tex_images[i], NULL);
-			tex_images[i] = VK_NULL_HANDLE;
-
-			free_device_memory(tex_device_memory_allocator, &tex_image_memory[i]);
-		}
-	}
-
-	for(uint32_t i = 0; i < DESTROY_LATENCY; i++) {
-		textures_destroy_unused_set(i);
-	}
-}
-
-VkResult
+enum RIResult_e
 vkpt_textures_destroy()
 {
-	destroy_tex_images();
-	vkDestroyDescriptorSetLayout(qvk.device, qvk.desc_set_layout_textures, NULL);
-	vkDestroyDescriptorPool(qvk.device, desc_pool_textures, NULL);
+	struct RIDevice *dev = vkpt_ri_device();
 
-	vkFreeMemory      (qvk.device, mem_blue_noise,      NULL);
-	vkDestroyImage    (qvk.device, img_blue_noise,      NULL);
-	vkDestroyImageView(qvk.device, imv_blue_noise,      NULL);
-	vkDestroySampler  (qvk.device, qvk.tex_sampler, NULL);
-	vkDestroySampler  (qvk.device, qvk.tex_sampler_nearest, NULL);
-	vkDestroySampler  (qvk.device, qvk.tex_sampler_nearest_mipmap_aniso, NULL);
-	vkDestroySampler  (qvk.device, qvk.tex_sampler_linear_clamp, NULL);
+	for (int i = 0; i < MAX_RIMAGES; i++)
+		destroy_gpu_texture(&tex_images[i]);
+	for (uint32_t i = 0; i < DESTROY_LATENCY; i++)
+		textures_destroy_unused_set(i);
 
-	destroy_envmap();
-	destroy_invalid_texture();
-	destroy_device_memory_allocator(tex_device_memory_allocator);
-	tex_device_memory_allocator = NULL;
+	destroy_gpu_texture(&tex_blue_noise);
+	destroy_gpu_texture(&tex_envmap);
+	destroy_gpu_texture(&tex_invalid);
 
-	normalize_destroy();
+	ri_program_dispose(&normalize_program, dev);
+	memset(&normalize_program, 0, sizeof(normalize_program));
+
+	for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+	{
+		ri_bindless_descriptor_set_destroy(&bindless_sets[i], dev);
+		memset(&bindless_sets[i], 0, sizeof(bindless_sets[i]));
+		buffer_destroy(&buf_texture_samplers[i]);
+	}
+	bindless_sets_created = false;
+	for (int i = 0; i < Q2_NUM_SAMPLERS; i++)
+		ri_sampler_dispose(&samplers[i], dev);
 
 	LOG_FUNC();
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-#ifdef VKPT_DEVICE_GROUPS
-static VkMemoryAllocateFlagsInfo mem_alloc_flags_broadcast = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-		.flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT,
-};
-#endif
-
-static VkFormat get_image_format(image_t *q_img)
+static uint32_t get_image_format(const image_t *q_img)
 {
 	switch(q_img->pixel_format)
 	{
 	case PF_R8G8B8A8_UNORM:
-		return q_img->is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+		return q_img->is_srgb ? RI_FORMAT_RGBA8_SRGB : RI_FORMAT_RGBA8_UNORM;
 	case PF_R16_UNORM:
-		return VK_FORMAT_R16_UNORM;
+		return RI_FORMAT_R16_UNORM;
 	}
 	assert(false);
-	return VK_FORMAT_R8G8B8A8_UNORM;
+	return RI_FORMAT_RGBA8_UNORM;
 }
 
-VkResult
+static size_t get_image_size(const image_t *q_img)
+{
+	const size_t bytes_per_pixel = q_img->pixel_format == PF_R16_UNORM ? 2 : 4;
+	return (size_t)q_img->upload_width * q_img->upload_height * bytes_per_pixel;
+}
+
+static struct RITextureBarrier mip_barrier(struct RITexture *texture, uint32_t mip, uint32_t before, uint32_t after)
+{
+	struct RITextureBarrier barrier = ri_texture_barrier(texture, before, after, 0, 0);
+	barrier.baseMip = mip;
+	barrier.mipCount = 1;
+	return barrier;
+}
+
+/* Records the upload of one texture: the base level from `staging`, the others
+ * scaled down from it. */
+static void
+record_texture_upload(struct RICmd *cmd_buf, const image_t *q_img, gpu_texture_t *texture,
+	BufferResource_t *staging, size_t offset)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+	uint32_t width = q_img->upload_width;
+	uint32_t height = q_img->upload_height;
+	const uint32_t num_mips = get_num_miplevels(width, height);
+	const uint32_t bytes_per_pixel = q_img->pixel_format == PF_R16_UNORM ? 2 : 4;
+
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(&texture->texture,
+		RI_RESOURCE_STATE_UNDEFINED, RI_RESOURCE_STATE_COPY_DST, 0, 0));
+
+	const struct RIBufferTextureCopyDesc copy = {
+		.bufferOffset = offset,
+		.bufferRowLength = width, .bufferImageHeight = height,
+		.bytesPerRow = width * bytes_per_pixel, .bytesPerImage = width * height * bytes_per_pixel,
+		.width = width, .height = height, .depth = 1,
+	};
+	ri_cmd_copy_buffer_to_texture(cmd_buf, dev, &staging->ri, &texture->texture, &copy);
+
+	uint32_t base_state = RI_RESOURCE_STATE_COPY_DST;
+	if (!ri_texture_view_is_empty(&texture->view_mip0))
+	{
+		ri_cmd_texture_barrier(cmd_buf, mip_barrier(&texture->texture, 0, base_state, RI_RESOURCE_STATE_UNORDERED_ACCESS));
+		base_state = RI_RESOURCE_STATE_UNORDERED_ACCESS;
+
+		const struct RIProgramDescriptorBinding binding =
+			ri_program_binding("gNormalMap", ri_descriptor_storage_image(dev, &texture->view_mip0));
+		ri_program_bind_compute_pipeline(&normalize_program, dev, cmd_buf, 0, "normalize normal map");
+		ri_program_bind_descriptors(&normalize_program, dev, cmd_buf, (uint32_t)qvk.frame_counter, &binding, 1,
+			RI_BIND_POINT_COMPUTE);
+		ri_cmd_dispatch(cmd_buf, dev, (width + 15) / 16, (height + 15) / 16, 1);
+	}
+	ri_cmd_texture_barrier(cmd_buf, mip_barrier(&texture->texture, 0, base_state, RI_RESOURCE_STATE_COPY_SRC));
+
+	for (uint32_t mip = 1; mip < num_mips; mip++)
+	{
+		const uint32_t next_width = max(width >> 1, 1);
+		const uint32_t next_height = max(height >> 1, 1);
+		const struct RIImageBlitDesc blit = {
+			.srcMipLevel = mip - 1, .srcWidth = width, .srcHeight = height,
+			.dstMipLevel = mip, .dstWidth = next_width, .dstHeight = next_height,
+			.filter = RI_BLIT_FILTER_LINEAR,
+		};
+		ri_cmd_blit_image(cmd_buf, dev, &texture->texture, &texture->texture, &blit);
+		ri_cmd_texture_barrier(cmd_buf, mip_barrier(&texture->texture, mip, RI_RESOURCE_STATE_COPY_DST, RI_RESOURCE_STATE_COPY_SRC));
+		width = next_width;
+		height = next_height;
+	}
+
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(&texture->texture,
+		RI_RESOURCE_STATE_COPY_SRC, RI_RESOURCE_STATE_SHADER_RESOURCE, 0, 0));
+}
+
+enum RIResult_e
 vkpt_textures_end_registration()
 {
 	if(!image_loading_dirty_flag)
-		return VK_SUCCESS;
+		return RI_SUCCESS;
 	image_loading_dirty_flag = 0;
 
-	VkImageCreateInfo img_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.extent = {
-			.width  = 1337,
-			.height = 1337,
-			.depth  = 1
-		},
-		.imageType             = VK_IMAGE_TYPE_2D,
-		.format                = VK_FORMAT_UNDEFINED,
-		.mipLevels             = 1,
-		.arrayLayers           = 1,
-		.samples               = VK_SAMPLE_COUNT_1_BIT,
-		.tiling                = VK_IMAGE_TILING_OPTIMAL,
-		.usage                 = VK_IMAGE_USAGE_TRANSFER_DST_BIT
-		                       | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-		                       | VK_IMAGE_USAGE_SAMPLED_BIT,
-		.sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
-		.queueFamilyIndexCount = qvk.queue_idx_graphics,
-		.initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
+	// Phase 1: create the new textures and count the memory their base levels take.
 
-	VkImageViewCreateInfo img_view_info = {
-		.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.viewType   = VK_IMAGE_VIEW_TYPE_2D,
-		.format     = VK_FORMAT_UNDEFINED,
-		.subresourceRange = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = 0,
-			.layerCount     = 1
-		},
-		.components     = {
-			VK_COMPONENT_SWIZZLE_R,
-			VK_COMPONENT_SWIZZLE_G,
-			VK_COMPONENT_SWIZZLE_B,
-			VK_COMPONENT_SWIZZLE_A
-		},
-	};
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1) {
-		mem_alloc_flags_broadcast.deviceMask = (1 << qvk.device_count) - 1;
-	}
-#endif
-
-	// Phase 1: Create the new texture objects, count the memory required to upload them all.
-	// Also, delete any storage image descriptors that may exist for previously uploaded textures.
-
+	struct RIDevice *dev = vkpt_ri_device();
+	static uint16_t new_images[MAX_RIMAGES];
 	uint32_t new_image_num = 0;
 	size_t   total_size = 0;
 	for(int i = 0; i < MAX_RIMAGES; i++)
 	{
-		image_t *q_img = r_images + i;
+		const image_t *q_img = r_images + i;
+		gpu_texture_t *texture = tex_images + i;
 
-		if (tex_upload_frames[i] == qvk.current_frame_index + 1)
-		{
-			normalize_write_descriptor(qvk.current_frame_index, i, tex_invalid_texture_image_view);
-			tex_upload_frames[i] = 0;
-		}
-
-		if (tex_images[i] != VK_NULL_HANDLE || !q_img->registration_sequence || q_img->pix_data == NULL)
+		if (!ri_texture_is_empty(&texture->texture) || !q_img->registration_sequence || q_img->pix_data == NULL)
 			continue;
 
-		img_info.extent.width = q_img->upload_width;
-		img_info.extent.height = q_img->upload_height;
-		img_info.mipLevels = get_num_miplevels(q_img->upload_width, q_img->upload_height);
-		img_info.format = get_image_format(q_img);
-		if (!q_img->is_srgb)
-			img_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-		else
-			img_info.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
-		
-		_VK(vkCreateImage(qvk.device, &img_info, NULL, tex_images + i));
-		ATTACH_LABEL_VARIABLE_NAME(tex_images[i], IMAGE, q_img->name);
-
-		tex_upload_frames[i] = qvk.current_frame_index + 1;
-
-		VkMemoryRequirements mem_req;
-		vkGetImageMemoryRequirements(qvk.device, tex_images[i], &mem_req);
-
-		assert(!(mem_req.alignment & (mem_req.alignment - 1)));
-		total_size += mem_req.alignment - 1;
-		total_size &= ~(mem_req.alignment - 1);
-		total_size += mem_req.size;
-
-		DeviceMemory* image_memory = tex_image_memory + i;
-		image_memory->size = mem_req.size;
-		image_memory->alignment = mem_req.alignment;
-		image_memory->memory_type = get_memory_type(mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-		DMAResult alloc_result = allocate_device_memory(tex_device_memory_allocator, image_memory);
-		if (alloc_result != DMA_SUCCESS)
+		const bool normalize = (q_img->flags & IF_NORMAL_MAP) && !q_img->is_srgb && q_img->pixel_format == PF_R8G8B8A8_UNORM;
+		const struct RITextureDesc desc = {
+			.type = RI_TEXTURE_2D, .format = get_image_format(q_img),
+			.width = q_img->upload_width, .height = q_img->upload_height, .depth = 1,
+			.mipNum = get_num_miplevels(q_img->upload_width, q_img->upload_height), .layerNum = 1,
+			// the lower levels are drawn on Metal
+			.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_TRANSFER_SRC | RI_USAGE_TRANSFER_DST
+				| RI_USAGE_COLOR_ATTACHMENT | (normalize ? RI_USAGE_SHADER_RESOURCE_STORAGE : 0),
+		};
+		if (!create_sampled_texture(&texture->texture, &texture->view, &desc, RI_VIEWTYPE_SHADER_RESOURCE_2D, q_img->name))
 		{
 			Com_Error(ERR_FATAL, "Failed to allocate GPU memory for game textures!\n");
-			return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			return RI_FAIL;
+		}
+		if (normalize)
+		{
+			const struct RITextureViewDesc view = {
+				.viewType = RI_VIEWTYPE_SHADER_RESOURCE_STORAGE_2D, .format = desc.format, .mipNum = 1, .layerNum = 1,
+			};
+			texture->view_mip0 = ri_texture_view_create(dev, &texture->texture, &view, 0);
 		}
 
-		VkBindImageMemoryInfo* bind_info = tex_bind_image_info + new_image_num;
-		bind_info->sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
-		bind_info->image = tex_images[i];
-		bind_info->memory = image_memory->memory;
-		bind_info->memoryOffset = image_memory->memory_offset;
-		
-		new_image_num++;
+		total_size = align(total_size, 256) + get_image_size(q_img);
+		new_images[new_image_num++] = i;
 	}
 
 	if (new_image_num == 0)
-		return VK_SUCCESS;
+		return RI_SUCCESS;
 
-	// Phase 2: Bind the image memory, create the views, create the storage image descriptors where appropriate.
+	// Phase 2: upload the image data and generate the mipmaps.
 
-	vkBindImageMemory2(qvk.device, new_image_num, tex_bind_image_info);
-	
-	for (int i = 0; i < MAX_RIMAGES; i++)
+	BufferResource_t staging;
+	if (buffer_create(&staging, total_size, RI_BUFFER_USAGE_TRANSFER_SRC, RI_MEMORY_HOST_UPLOAD) != RI_SUCCESS)
 	{
-		if (tex_upload_frames[i] != qvk.current_frame_index + 1)
-			continue;
-
-		image_t* q_img = r_images + i;
-		
-		int num_mip_levels = get_num_miplevels(q_img->upload_width, q_img->upload_height);
-
-		img_view_info.image = tex_images[i];
-		img_view_info.subresourceRange.levelCount = num_mip_levels;
-		img_view_info.format = get_image_format(q_img);
-		_VK(vkCreateImageView(qvk.device, &img_view_info, NULL, tex_image_views + i));
-		ATTACH_LABEL_VARIABLE_NAME(tex_image_views[i], IMAGE_VIEW, va("tex_image_view:%s", q_img->name));
-
-		if (!q_img->is_srgb)
-		{
-			img_view_info.subresourceRange.levelCount = 1;
-			_VK(vkCreateImageView(qvk.device, &img_view_info, NULL, tex_image_views_mip0 + i));
-			ATTACH_LABEL_VARIABLE_NAME(tex_image_views_mip0[i], IMAGE_VIEW, va("tex_image_view_mip0:%s", q_img->name));
-
-			normalize_write_descriptor(qvk.current_frame_index, i, tex_image_views_mip0[i]);
-		}
+		Com_Error(ERR_FATAL, "Failed to allocate memory for uploading game textures!\n");
+		return RI_FAIL;
 	}
 
-	// Phase 3: Upload the image data.
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-	BufferResource_t buf_img_upload;
-	buffer_create(&buf_img_upload, total_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-	
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	char *staging_buffer = buffer_map(&buf_img_upload);
-
+	byte *staging_data = buffer_map(&staging);
 	size_t offset = 0;
-	for (int i = 0; i < MAX_RIMAGES; i++)
+	for (uint32_t i = 0; i < new_image_num; i++)
 	{
-		image_t *q_img = r_images + i;
-
-		if (tex_upload_frames[i] != qvk.current_frame_index + 1)
-			continue;
-		
-		int num_mip_levels = get_num_miplevels(q_img->upload_width, q_img->upload_height);
-
-		VkMemoryRequirements mem_req;
-		vkGetImageMemoryRequirements(qvk.device, tex_images[i], &mem_req);
-
-		assert(!(mem_req.alignment & (mem_req.alignment - 1)));
-		offset += mem_req.alignment - 1;
-		offset &= ~(mem_req.alignment - 1);
-
-		int wd = q_img->upload_width;
-		int ht = q_img->upload_height;
-
-		VkImageSubresourceRange subresource_range = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = num_mip_levels,
-			.baseArrayLayer = 0,
-			.layerCount     = 1
-		};
-
-		IMAGE_BARRIER(cmd_buf,
-			.image            = tex_images[i],
-			.subresourceRange = subresource_range,
-			.srcAccessMask    = 0,
-			.dstAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-			.oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
-			.newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-		);
-
-		int bytes_per_pixel = q_img->pixel_format == PF_R16_UNORM ? 2 : 4;
-		memcpy(staging_buffer + offset, q_img->pix_data, wd * ht * bytes_per_pixel);
-
-		VkBufferImageCopy cpy_info = {
-			.bufferOffset = offset,
-			.imageSubresource = { 
-				.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-				.mipLevel       = 0,
-				.baseArrayLayer = 0,
-				.layerCount     = 1,
-			},
-			.imageOffset    = { 0, 0, 0 },
-			.imageExtent    = { wd, ht, 1 }
-		};
-
-		vkCmdCopyBufferToImage(cmd_buf, buf_img_upload.buffer, tex_images[i],
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy_info);
-
-		// Transition mip 0 to VK_IMAGE_LAYOUT_GENERAL for use in the next command list.
-
-		subresource_range.baseMipLevel = 0;
-		subresource_range.levelCount = 1;
-
-		IMAGE_BARRIER(cmd_buf,
-			.image = tex_images[i],
-			.subresourceRange = subresource_range,
-			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-			.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			.newLayout = VK_IMAGE_LAYOUT_GENERAL
-		);
-
-		offset += mem_req.size;
+		const image_t *q_img = r_images + new_images[i];
+		offset = align(offset, 256);
+		memcpy(staging_data + offset, q_img->pix_data, get_image_size(q_img));
+		record_texture_upload(cmd_buf, q_img, &tex_images[new_images[i]], &staging, offset);
+		offset += get_image_size(q_img);
 	}
+	buffer_unmap(&staging);
 
-	buffer_unmap(&buf_img_upload);
-	staging_buffer = NULL;
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-	// Phase 4: Process the normal maps using a compute shader, generate mipmaps.
-	// This phase executes in a separate command buffer because Vulkan thinks that
-	// the normalization pass may access all descriptors in the set, even those which
-	// are not yet transitioned from LAYOUT_UNDEFINED to LAYOUT_GENERAL. So the
-	// transitions happen in the previous phase command buffer.
-
-	cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	for (int i = 0; i < MAX_RIMAGES; i++)
-	{
-		image_t* q_img = r_images + i;
-
-		if (tex_upload_frames[i] != qvk.current_frame_index + 1)
-			continue;
-
-		VkImageSubresourceRange subresource_range = {
-			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel = 0,
-			.levelCount = 1,
-			.baseArrayLayer = 0,
-			.layerCount = 1
-		};
-
-		bool normalize = (q_img->flags & IF_NORMAL_MAP) && !q_img->is_srgb;
-
-		if (normalize)
-		{
-			vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, normalize_pipeline);
-
-			vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, normalize_pipeline_layout,
-				0, 1, &normalize_descriptor_sets[qvk.current_frame_index], 0, NULL);
-
-			// Push constant: image index.
-			vkCmdPushConstants(cmd_buf, normalize_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &i);
-
-			vkCmdDispatch(cmd_buf, 
-				(q_img->upload_width + 15) / 16, 
-				(q_img->upload_height + 15) / 16, 1);
-		}
-
-		int num_mip_levels = get_num_miplevels(q_img->upload_width, q_img->upload_height);
-
-		int wd = q_img->upload_width;
-		int ht = q_img->upload_height;
-		
-		for (int mip = 1; mip < num_mip_levels; mip++) 
-		{
-			subresource_range.baseMipLevel = mip - 1;
-			
-			IMAGE_BARRIER(cmd_buf,
-				.image = tex_images[i],
-				.subresourceRange = subresource_range,
-				.srcAccessMask = (normalize && mip == 1) ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT,
-				.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-				.oldLayout = (mip == 1) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			);
-			
-			int nwd = (wd > 1) ? (wd >> 1) : wd;
-			int nht = (ht > 1) ? (ht >> 1) : ht;
-
-			VkImageBlit region = {
-				.srcSubresource = {
-					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-					.mipLevel = mip - 1,
-					.baseArrayLayer = 0,
-					.layerCount = 1
-				},
-				.srcOffsets = { 
-					{ 0, 0, 0 }, 
-					{ wd, ht, 1 } },
-
-				.dstSubresource = {
-					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-					.mipLevel = mip,
-					.baseArrayLayer = 0,
-					.layerCount = 1
-				},
-				.dstOffsets = { 
-					{ 0, 0, 0 }, 
-					{ nwd, nht, 1 } }
-			};
-
-			vkCmdBlitImage(
-				cmd_buf, 
-				tex_images[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 
-				tex_images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 
-				1, &region, 
-				VK_FILTER_LINEAR);
-			
-			IMAGE_BARRIER(cmd_buf,
-				.image = tex_images[i],
-				.subresourceRange = subresource_range,
-				.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-				.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-			);
-
-			wd = nwd;
-			ht = nht;
-		}
-
-		subresource_range.baseMipLevel = num_mip_levels - 1;
-
-		IMAGE_BARRIER(cmd_buf,
-			.image = tex_images[i],
-			.subresourceRange = subresource_range,
-			.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-			);
-	}
-	
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
 
 	// Schedule the upload buffer for delayed destruction.
 
 	const uint32_t destroy_frame_index = (qvk.frame_counter + MAX_FRAMES_IN_FLIGHT) % DESTROY_LATENCY;
 	UnusedResources* unused_resources = texture_system.unused_resources + destroy_frame_index;
-
-	const uint32_t unused_index = unused_resources->buffer_num++;
-	unused_resources->buffers[unused_index] = buf_img_upload.buffer;
-	unused_resources->buffer_memory[unused_index] = buf_img_upload.memory;
+	if (unused_resources->buffer_num == MAX_RBUFFERS)
+	{
+		vkpt_ri_wait_idle();
+		for (uint32_t i = 0; i < unused_resources->buffer_num; i++)
+			buffer_destroy(&unused_resources->buffers[i]);
+		unused_resources->buffer_num = 0;
+	}
+	unused_resources->buffers[unused_resources->buffer_num++] = staging;
 
 	vkpt_invalidate_texture_descriptors();
 
-	size_t texture_memory_allocated, texture_memory_used;
-	get_device_malloc_stats(tex_device_memory_allocator, &texture_memory_allocated, &texture_memory_used);
-	Com_DPrintf("Texture pool: using %.2f MB, allocated %.2f MB\n", 
-		(float)texture_memory_used / megabyte, (float)texture_memory_allocated / megabyte);
+	Com_DPrintf("Uploaded %u textures, %.2f MB\n", new_image_num, (float)total_size / megabyte);
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
+}
+
+/* Q2_SAMPLER_* for a material texture. */
+static uint32_t select_sampler(const image_t *q_img)
+{
+	if (q_img->type == IT_WALL || q_img->type == IT_SKIN) {
+		if (cvar_pt_nearest->integer == 1)
+			return Q2_SAMPLER_NEAREST_MIPMAP_ANISO;
+		if (cvar_pt_nearest->integer >= 2)
+			return Q2_SAMPLER_NEAREST;
+		return Q2_SAMPLER_LINEAR_REPEAT;
+	}
+	if (q_img->flags & IF_NEAREST)
+		return Q2_SAMPLER_NEAREST;
+	if ((q_img->flags & IF_BILERP) || q_img->type == IT_SPRITE)
+		return Q2_SAMPLER_LINEAR_CLAMP;
+	if (q_img->type == IT_FONT)
+		return cvar_pt_bilerp_chars->integer == 0 ? Q2_SAMPLER_NEAREST : Q2_SAMPLER_LINEAR_CLAMP;
+	if (q_img->type == IT_PIC)
+		return cvar_pt_bilerp_pics->integer == 0 ? Q2_SAMPLER_NEAREST : Q2_SAMPLER_LINEAR_CLAMP;
+	return Q2_SAMPLER_LINEAR_REPEAT;
 }
 
 void vkpt_textures_update_descriptor_set()
@@ -1919,292 +1237,145 @@ void vkpt_textures_update_descriptor_set()
 		return;
 
 	descriptor_set_dirty_flags[qvk.current_frame_index] = 0;
-	
-	for(int i = 0; i < MAX_RIMAGES; i++) {
-		image_t *q_img = r_images + i;
-		
-		VkImageView image_view = tex_image_views[i];
-		if (image_view == VK_NULL_HANDLE)
-			image_view = tex_invalid_texture_image_view;
-		
-		VkSampler sampler = qvk.tex_sampler;
 
-		if (q_img->type == IT_WALL || q_img->type == IT_SKIN) {
-			if (cvar_pt_nearest->integer == 1)
-				sampler = qvk.tex_sampler_nearest_mipmap_aniso;
-			else if (cvar_pt_nearest->integer >= 2)
-				sampler = qvk.tex_sampler_nearest;
-		} else if (q_img->flags & IF_NEAREST) {
-			sampler = qvk.tex_sampler_nearest;
-		} else if (q_img->flags & IF_BILERP) {
-			sampler = qvk.tex_sampler_linear_clamp;
-		} else if (q_img->type == IT_SPRITE) {
-			sampler = qvk.tex_sampler_linear_clamp;
-		} else if (q_img->type == IT_FONT) {
-			sampler = (cvar_pt_bilerp_chars->integer == 0) ? qvk.tex_sampler_nearest : qvk.tex_sampler_linear_clamp;
-		} else if (q_img->type == IT_PIC) {
-			sampler = (cvar_pt_bilerp_pics->integer == 0) ? qvk.tex_sampler_nearest : qvk.tex_sampler_linear_clamp;
-		} 
+	enum { BATCH = 256 };
+	static struct RIBindlessWriteBinding writes[BATCH];
 
-		VkDescriptorImageInfo img_info = {
-			.imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-			.imageView   = image_view,
-			.sampler     = sampler,
-		};
+	struct RIDevice *dev = vkpt_ri_device();
+	uint32_t *texture_samplers = buffer_map(&buf_texture_samplers[qvk.current_frame_index]);
 
-		VkWriteDescriptorSet descriptor_set_write = {
-			.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet          = qvk_get_current_desc_set_textures(),
-			.dstBinding      = GLOBAL_TEXTURES_TEX_ARR_BINDING_IDX,
-			.dstArrayElement = i,
-			.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.descriptorCount = 1,
-			.pImageInfo      = &img_info,
-		};
-
-		vkUpdateDescriptorSets(qvk.device, 1, &descriptor_set_write, 0, NULL);
-	}
-}
-
-static VkResult
-create_readback_image(VkImage *image, VkDeviceMemory *memory, VkDeviceSize *memory_size, VkFormat format, uint32_t width, uint32_t height)
-{
-	VkImageCreateInfo dump_image_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.imageType = VK_IMAGE_TYPE_2D,
-		.format = format,
-		.extent.width = width,
-		.extent.height = height,
-		.extent.depth = 1,
-		.mipLevels = 1,
-		.arrayLayers = 1,
-		.samples = VK_SAMPLE_COUNT_1_BIT,
-		.tiling = VK_IMAGE_TILING_LINEAR,
-		.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
-
-	_VK(vkCreateImage(qvk.device, &dump_image_info, NULL, image));
-
-	VkMemoryRequirements mem_req;
-	vkGetImageMemoryRequirements(qvk.device, *image, &mem_req);
-
-	VkMemoryAllocateInfo mem_alloc_info = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.allocationSize = mem_req.size,
-		.memoryTypeIndex = get_memory_type(mem_req.memoryTypeBits,
-									VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
-	};
-
-	_VK(vkAllocateMemory(qvk.device, &mem_alloc_info, NULL, memory));
-	_VK(vkBindImageMemory(qvk.device, *image, *memory, 0));
-
-	*memory_size = mem_req.size;
-
-	return VK_SUCCESS;
-}
-
-static void
-destroy_readback_image(VkImage *image, VkDeviceMemory *memory, VkDeviceSize *memory_size)
-{
-	vkDestroyImage(qvk.device, *image, NULL);
-	*image = VK_NULL_HANDLE;
-
-	vkFreeMemory(qvk.device, *memory, NULL);
-	*memory = VK_NULL_HANDLE;
-	*memory_size = 0;
-}
-
-static VkDeviceSize available_video_memory(void)
-{
-	VkDeviceSize mem = 0;
-	for (uint32_t heap_num = 0; heap_num < qvk.mem_properties.memoryHeapCount; heap_num++)
+	for (uint32_t first = 0; first < MAX_RIMAGES; first += BATCH)
 	{
-		if((qvk.mem_properties.memoryHeaps[heap_num].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
-			mem += qvk.mem_properties.memoryHeaps[heap_num].size;
-	}
-	return mem;
-}
-
-#define IMAGE_CREATE_INFO(_vkformat, _w, _h)	\
-	{ \
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, \
-		.imageType = VK_IMAGE_TYPE_2D, \
-		.format = _vkformat, \
-		.extent = { \
-			.width  = _w, \
-			.height = _h, \
-			.depth  = 1 \
-		}, \
-		.mipLevels             = 1, \
-		.arrayLayers           = 1, \
-		.samples               = VK_SAMPLE_COUNT_1_BIT, \
-		.tiling                = VK_IMAGE_TILING_OPTIMAL, \
-		.usage                 = VK_IMAGE_USAGE_STORAGE_BIT \
-		                       | VK_IMAGE_USAGE_TRANSFER_SRC_BIT \
-		                       | VK_IMAGE_USAGE_TRANSFER_DST_BIT \
-		                       | VK_IMAGE_USAGE_SAMPLED_BIT \
-		                       | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, \
-		.sharingMode           = VK_SHARING_MODE_EXCLUSIVE, \
-		.queueFamilyIndexCount = qvk.queue_idx_graphics, \
-		.initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED, \
-	}
-
-#define IMAGEVIEW_CREATE_INFO(_image, _vkformat)	\
-	{ \
-		.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, \
-		.viewType   = VK_IMAGE_VIEW_TYPE_2D, \
-		.format     = _vkformat, \
-		.image      = _image, \
-		.subresourceRange = { \
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT, \
-			.baseMipLevel   = 0, \
-			.levelCount     = 1, \
-			.baseArrayLayer = 0, \
-			.layerCount     = 1 \
-		}, \
-		.components     = { \
-			VK_COMPONENT_SWIZZLE_R, \
-			VK_COMPONENT_SWIZZLE_G, \
-			VK_COMPONENT_SWIZZLE_B, \
-			VK_COMPONENT_SWIZZLE_A \
-		}, \
-	}
-
-#define IMAGE_WRITE_DESCRIPTOR_SET(_even_odd, _binding, _p_image_info) \
-	{ \
-		.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, \
-		.dstSet          = _even_odd ? qvk.desc_set_textures_odd : qvk.desc_set_textures_even, \
-		.dstBinding      = BINDING_OFFSET_IMAGES + _binding, \
-		.dstArrayElement = 0, \
-		.descriptorCount = 1, \
-		.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, \
-		.pImageInfo      = _p_image_info, \
-	}
-
-#define TEXTURE_WRITE_DESCRIPTOR_SET(_even_odd, _binding, _p_image_info) \
-	{ \
-		.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, \
-		.dstSet          = _even_odd ? qvk.desc_set_textures_odd : qvk.desc_set_textures_even, \
-		.dstBinding      = BINDING_OFFSET_TEXTURES + _binding, \
-		.dstArrayElement = 0, \
-		.descriptorCount = 1, \
-		.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, \
-		.pImageInfo      = _p_image_info, \
-	}
-
-static VkResult create_image(const VkImageCreateInfo *image_create_info, VkImage *image, VkDeviceMemory *image_mem, VkImage *images_local, VkDeviceSize *image_size)
-{
-	_VK(vkCreateImage(qvk.device, image_create_info, NULL, image));
-	ATTACH_LABEL_VARIABLE(*image, IMAGE);
-
-	VkMemoryRequirements mem_req;
-	vkGetImageMemoryRequirements(qvk.device, *image, &mem_req);
-
-	*image_size = align(mem_req.size, mem_req.alignment);
-
-	VkResult alloc_result = allocate_gpu_memory(mem_req, image_mem);
-	if (alloc_result != VK_SUCCESS)
-		return alloc_result;
-
-	ATTACH_LABEL_VARIABLE(*image_mem, DEVICE_MEMORY);
-
-	_VK(vkBindImageMemory(qvk.device, *image, *image_mem, 0));
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1) {
-		// create per-device local image bindings so we can copy back and forth
-
-		// create copies of the same image object that will receive full per-GPU mappings
-		for(int d = 0; d < qvk.device_count; d++)
+		const uint32_t count = min(BATCH, MAX_RIMAGES - first);
+		for (uint32_t i = 0; i < count; i++)
 		{
-			_VK(vkCreateImage(qvk.device, image_create_info, NULL, images_local + d));
-			ATTACH_LABEL_VARIABLE(images_local[d], IMAGE);
+			struct RITextureView *view = &tex_images[first + i].view;
+			if (ri_texture_view_is_empty(view))
+				view = &tex_invalid.view;
 
-			uint32_t device_indices[VKPT_MAX_GPUS];
+			const uint32_t sampler = select_sampler(r_images + first + i);
+			texture_samplers[first + i] = sampler;
 
-			for (int j = 0; j < VKPT_MAX_GPUS; j++)
-			{
-				// all GPUs attach to memory on one device for this image object
-				device_indices[j] = (uint32_t)d;
-			}
-
-			// shut up lunarg
-			{
-				VkMemoryRequirements mem_req;
-				vkGetImageMemoryRequirements(qvk.device, images_local[d], &mem_req);
-			}
-
-			VkBindImageMemoryDeviceGroupInfo device_group_info = {
-				.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO,
-				.pNext = NULL,
-				.deviceIndexCount = qvk.device_count,
-				.pDeviceIndices = device_indices,
-				.splitInstanceBindRegionCount = 0,
-				.pSplitInstanceBindRegions = NULL,
-			};
-
-			VkBindImageMemoryInfo bind_info = {
-				.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
-				.pNext = &device_group_info,
-				.image = images_local[d],
-				.memory = *image_mem,
-				.memoryOffset = 0,
-			};
-
-			_VK(vkBindImageMemory2(qvk.device, 1, &bind_info));
+			writes[i].binding = Q2_BLOCK_TEXTURES;
+			writes[i].arrayElement = first + i;
+			writes[i].descriptor = ri_descriptor_sampled_image(dev, view, RI_RESOURCE_STATE_SHADER_RESOURCE);
 		}
-	}
-#endif
 
-	return VK_SUCCESS;
+		ri_bindless_descriptor_set_write_descriptors(&bindless_sets[qvk.current_frame_index], dev, writes, count, NULL);
+	}
+
+	buffer_unmap(&buf_texture_samplers[qvk.current_frame_index]);
 }
 
-VkResult
+/* Creates an image passes render to, read and write; it stays in the GENERAL state. */
+static bool
+create_frame_image(struct RITexture *image, struct RITextureView *view, struct RITextureView *storage_view,
+	uint32_t format, uint32_t width, uint32_t height, const char *name)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+	const struct RITextureDesc desc = {
+		.type = RI_TEXTURE_2D, .format = format,
+		.width = width, .height = height, .depth = 1, .mipNum = 1, .layerNum = 1,
+		.usage = RI_USAGE_SHADER_RESOURCE | RI_USAGE_SHADER_RESOURCE_STORAGE | RI_USAGE_COLOR_ATTACHMENT
+			| RI_USAGE_TRANSFER_SRC | RI_USAGE_TRANSFER_DST | RI_USAGE_SIMULTANEOUS_ACCESS,
+	};
+	*image = ri_texture_create(dev, &desc, 0);
+	if (ri_texture_is_empty(image))
+		return false;
+	ri_texture_set_debug_object_name(image, dev, name);
+
+	struct RITextureViewDesc view_desc = {
+		.viewType = RI_VIEWTYPE_SHADER_RESOURCE_2D, .format = format, .mipNum = 1, .layerNum = 1,
+	};
+	*view = ri_texture_view_create(dev, image, &view_desc, 0);
+	if (ri_texture_view_is_empty(view))
+		return false;
+	if (storage_view)
+	{
+		view_desc.viewType = RI_VIEWTYPE_SHADER_RESOURCE_STORAGE_2D;
+		*storage_view = ri_texture_view_create(dev, image, &view_desc, 0);
+		if (ri_texture_view_is_empty(storage_view))
+			return false;
+	}
+	return true;
+}
+
+/* Points the bindings of the frame images at them, in both sets. */
+static void write_frame_image_descriptors(void)
+{
+	struct RIDevice *dev = vkpt_ri_device();
+
+	/* The image each binding shows in even and in odd frames: `_A` and `_B` swap. */
+	static const uint8_t images_of_set[2][NUM_IMAGES] = {
+#define IMG_DO(_name, _binding, ...) [_binding] = VKPT_IMG_##_name,
+		{ LIST_IMAGES LIST_IMAGES_A_B },
+		{ LIST_IMAGES LIST_IMAGES_B_A },
+#undef IMG_DO
+	};
+
+	for (int set = 0; set < 2; set++)
+	{
+		struct RIBindlessWriteBinding writes[NUM_IMAGES];
+		for (int binding = 0; binding < NUM_IMAGES; binding++)
+		{
+			writes[binding].binding = Q2_BLOCK_IMAGES + binding;
+			writes[binding].arrayElement = 0;
+			writes[binding].descriptor = ri_descriptor_sampled_image(dev,
+				&qvk.frame_views[images_of_set[set][binding]], RI_RESOURCE_STATE_GENERAL);
+		}
+		ri_bindless_descriptor_set_write_descriptors(&bindless_sets[set], dev, writes, NUM_IMAGES, NULL);
+	}
+}
+
+struct RITextureView *vkpt_frame_image_storage_view(int binding)
+{
+	static const uint8_t swapped[NUM_IMAGES] = {
+#define IMG_DO(_name, _binding, ...) [_binding] = VKPT_IMG_##_name,
+		LIST_IMAGES LIST_IMAGES_B_A
+#undef IMG_DO
+	};
+	return &qvk.frame_storage_views[(qvk.frame_counter & 1) ? swapped[binding] : binding];
+}
+
+enum RIResult_e
 vkpt_create_images()
 {
-	VkImageCreateInfo images_create_info[NUM_IMAGES] = {
-#define IMG_DO(_name, _binding, _vkformat, _glslformat, _w, _h) \
-	[VKPT_IMG_##_name] = IMAGE_CREATE_INFO(VK_FORMAT_##_vkformat, _w, _h),
-LIST_IMAGES
-LIST_IMAGES_A_B
+	const struct {
+		const char *name;
+		uint32_t format;
+		uint32_t width, height;
+	} infos[NUM_IMAGES] = {
+#define IMG_DO(_name, _binding, _format, _glslformat, _w, _h) \
+		[VKPT_IMG_##_name] = { #_name, RI_FORMAT_##_format, _w, _h },
+		LIST_IMAGES
+		LIST_IMAGES_A_B
 #undef IMG_DO
 	};
 
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1)
-	{
-#define IMG_DO(_name, _binding, _vkformat, _glslformat, _w, _h) \
-	images_create_info[VKPT_IMG_##_name].flags |= \
-		VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
-LIST_IMAGES
-LIST_IMAGES_A_B
-#undef IMG_DO
-	}
-#endif
+	struct RIDevice *dev = vkpt_ri_device();
+	uint64_t total_size = 0;
 
-	VkDeviceSize total_size = 0;
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
 	for(int i = 0; i < NUM_IMAGES; i++)
 	{
-		VkImage *images_local = NULL;
-	#ifdef VKPT_DEVICE_GROUPS
-		images_local = qvk.images_local[i];
-	#endif
-		VkDeviceSize image_size = 0;
-		VkResult create_result = create_image(images_create_info + i, qvk.images + i, mem_images + i, images_local, &image_size);
+		const uint32_t format = infos[i].format;
+		const uint64_t image_size = (uint64_t)infos[i].width * infos[i].height * GetRIFormatProps(format)->stride;
 		total_size += image_size;
-		if (create_result != VK_SUCCESS)
+		if (!create_frame_image(&qvk.frame_images[i], &qvk.frame_views[i], &qvk.frame_storage_views[i],
+				format, infos[i].width, infos[i].height, infos[i].name))
 		{
             Com_Printf("Memory allocation error. Current total = %.2f MB, failed chunk = %.2f MB\n", (float)total_size / megabyte, (float)image_size / megabyte);
             Com_Error(ERR_FATAL, "Failed to allocate GPU memory for screen-space textures!\n");
-			return create_result;
+			return RI_FAIL;
 		}
+
+		ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(&qvk.frame_images[i],
+			RI_RESOURCE_STATE_UNDEFINED, RI_RESOURCE_STATE_GENERAL, 0, 0));
 	}
 
-	VkDeviceSize video_memory_size = available_video_memory();
-	if(total_size > video_memory_size / 2)
+	const uint64_t video_memory_size = dev->physicalAdapter.videoMemorySize;
+	if(video_memory_size != 0 && total_size > video_memory_size / 2)
 	{
 		Com_WPrintf("Warning: The renderer uses %.2f MB for internal screen-space resources, which is\n"
 		            "more than half of the available video memory (%.2f MB). This may cause poor performance.\n"
@@ -2217,348 +1388,70 @@ LIST_IMAGES_A_B
 		Com_DPrintf("Screen-space image memory: %.2f MB\n", (float)total_size / megabyte);
 	}
 
-	/* attach labels to images */
-#define IMG_DO(_name, _binding, ...) \
-	ATTACH_LABEL_VARIABLE_NAME(qvk.images[VKPT_IMG_##_name], IMAGE, #_name);	\
-	ATTACH_LABEL_VARIABLE_NAME(mem_images[VKPT_IMG_##_name], DEVICE_MEMORY, "mem:" #_name);
-	LIST_IMAGES
-	LIST_IMAGES_A_B
-#undef IMG_DO
+	write_frame_image_descriptors();
 
-
-#define IMG_DO(_name, _binding, _vkformat, _glslformat, _w, _h) \
-	[VKPT_IMG_##_name] = IMAGEVIEW_CREATE_INFO(qvk.images[VKPT_IMG_##_name], VK_FORMAT_##_vkformat),
-
-	VkImageViewCreateInfo images_view_create_info[NUM_IMAGES] = {
-		LIST_IMAGES
-		LIST_IMAGES_A_B
-	};
-#undef IMG_DO
-
-
-	for(int i = 0; i < NUM_IMAGES; i++) {
-		_VK(vkCreateImageView(qvk.device, images_view_create_info + i, NULL, qvk.images_views + i));
-
-#ifdef VKPT_DEVICE_GROUPS
-		if (qvk.device_count > 1) {
-			for(int d = 0; d < qvk.device_count; d++) {
-				VkImageViewCreateInfo info = images_view_create_info[i];
-				info.image = qvk.images_local[i][d];
-				_VK(vkCreateImageView(qvk.device, &info, NULL, &qvk.images_views_local[i][d]));
-			}
-		}
-#endif
-	}
-
-	/* attach labels to image views */
-#define IMG_DO(_name, ...) \
-	ATTACH_LABEL_VARIABLE_NAME(qvk.images_views[VKPT_IMG_##_name], IMAGE_VIEW, #_name);
-	LIST_IMAGES
-	LIST_IMAGES_A_B
-#undef IMG_DO
-
-#define IMG_DO(_name, ...) \
-	[VKPT_IMG_##_name] = { \
-		.sampler     = VK_NULL_HANDLE, \
-		.imageView   = qvk.images_views[VKPT_IMG_##_name], \
-		.imageLayout = VK_IMAGE_LAYOUT_GENERAL \
-	},
-	VkDescriptorImageInfo desc_output_img_info[] = {
-		LIST_IMAGES
-		LIST_IMAGES_A_B
-	};
-#undef IMG_DO
-
-	VkDescriptorImageInfo img_info[] = {
-#define IMG_DO(_name, ...) \
-		[VKPT_IMG_##_name] = { \
-			.imageLayout = VK_IMAGE_LAYOUT_GENERAL, \
-			.imageView   = qvk.images_views[VKPT_IMG_##_name], \
-			.sampler     = qvk.tex_sampler_nearest, \
-		},
-
-		LIST_IMAGES
-		LIST_IMAGES_A_B
-	};
-#undef IMG_DO
-
-	for(int i = VKPT_IMG_BLOOM_HBLUR; i <= VKPT_IMG_BLOOM_VBLUR; i++) {
-		img_info[i].sampler = qvk.tex_sampler_linear_clamp;
-	}
-	img_info[VKPT_IMG_ASVGF_TAA_A].sampler = qvk.tex_sampler;
-	img_info[VKPT_IMG_ASVGF_TAA_B].sampler = qvk.tex_sampler;
-	img_info[VKPT_IMG_TAA_OUTPUT].sampler = qvk.tex_sampler;
-
-	VkWriteDescriptorSet output_img_write[NUM_IMAGES * 2];
-
-	for (int even_odd = 0; even_odd < 2; even_odd++)
+	if (qvk.swapchain)
 	{
-		/* create information to update descriptor sets */
-#define IMG_DO(_name, _binding, ...) { \
-			VkWriteDescriptorSet elem_image = IMAGE_WRITE_DESCRIPTOR_SET(even_odd, _binding, desc_output_img_info + VKPT_IMG_##_name); \
-			VkWriteDescriptorSet elem_texture = TEXTURE_WRITE_DESCRIPTOR_SET(even_odd, _binding, img_info + VKPT_IMG_##_name); \
-			output_img_write[2 * VKPT_IMG_##_name] = elem_image; \
-			output_img_write[2 * VKPT_IMG_##_name + 1] = elem_texture; \
-		}
-		LIST_IMAGES;
-		if (even_odd)
-		{
-			LIST_IMAGES_B_A;
-		}
-		else
-		{
-			LIST_IMAGES_A_B;
-		}
-#undef IMG_DO
-
-		vkUpdateDescriptorSets(qvk.device, LENGTH(output_img_write), output_img_write, 0, NULL);
+		const struct RITextureDesc desc = {
+			.type = RI_TEXTURE_2D, .format = qvk.swapchain->format,
+			.width = qvk.extent_unscaled.width, .height = qvk.extent_unscaled.height, .depth = 1,
+			.mipNum = 1, .layerNum = 1,
+			.usage = RI_USAGE_TRANSFER_SRC | RI_USAGE_TRANSFER_DST,
+		};
+		qvk.screenshot_image = ri_texture_create(dev, &desc, 0);
+		ri_texture_set_debug_object_name(&qvk.screenshot_image, dev, "screenshot image");
 	}
 
-	if (qvk.extent_unscaled.width * qvk.extent_unscaled.height > 0)
-	{
-		create_readback_image(&qvk.screenshot_image, &qvk.screenshot_image_memory, &qvk.screenshot_image_memory_size, qvk.surf_format.format, qvk.extent_unscaled.width, qvk.extent_unscaled.height);
-    }
-#ifdef VKPT_IMAGE_DUMPS
-	create_readback_image(&qvk.dump_image, &qvk.dump_image_memory, &qvk.dump_image_memory_size, VK_FORMAT_R16G16B16A16_SFLOAT, qvk.extent_screen_images.width, qvk.extent_screen_images.height);
-#endif
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
+	ri_queue_wait_idle(qvk.queue_graphics, dev);
 
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	VkImageSubresourceRange subresource_range = {
-		.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel   = 0,
-		.levelCount     = 1,
-		.baseArrayLayer = 0,
-		.layerCount     = 1
-	};
-
-	for (int i = 0; i < NUM_IMAGES; i++) {
-		IMAGE_BARRIER(cmd_buf,
-			.image = qvk.images[i],
-			.subresourceRange = subresource_range,
-			.srcAccessMask = 0,
-			.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-		);
-
-#ifdef VKPT_DEVICE_GROUPS
-		if (qvk.device_count > 1) {
-			for(int d = 0; d < qvk.device_count; d++) 
-			{
-				set_current_gpu(cmd_buf, d);
-
-				IMAGE_BARRIER(cmd_buf,
-					.image = qvk.images_local[i][d],
-					.subresourceRange = subresource_range,
-					.srcAccessMask = 0,
-					.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-					.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-					.newLayout = VK_IMAGE_LAYOUT_GENERAL
-				);
-			}
-
-			set_current_gpu(cmd_buf, ALL_GPUS);
-		}
-#endif
-
-	}
-
-	IMAGE_BARRIER_STAGES(cmd_buf,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT,
-		.image = qvk.screenshot_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-		);
-
-#ifdef VKPT_IMAGE_DUMPS
-	IMAGE_BARRIER_STAGES(cmd_buf,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT,
-		.image = qvk.dump_image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-	);
-#endif
-	
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-	vkQueueWaitIdle(qvk.queue_graphics);
-
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-static VkResult lazy_image_create(vkpt_lazy_image_t *lazy_image, int w, int h, VkFormat format, const char *descr)
-{
-	VkImageCreateInfo image_create_info = IMAGE_CREATE_INFO(format, w, h);
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1)
-		image_create_info.flags |= VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
-#endif
-
-	VkDeviceSize image_size = 0;
-	VkResult create_result = create_image(&image_create_info, &lazy_image->image, &lazy_image->image_mem, lazy_image->image_local, &image_size);
-	if (create_result != VK_SUCCESS)
-	{
-		Com_Printf("Memory allocation error. Failed chunk = %.2f MB\n", (float)image_size / megabyte);
-		Com_Error(ERR_FATAL, "Failed to allocate GPU memory for screen-space textures!\n");
-		return create_result;
-	}
-
-	Com_DPrintf("Allocated memory for image '%s': %.2f MB\n", descr, (float)image_size / megabyte);
-
-	/* attach label to image */
-	ATTACH_LABEL_VARIABLE_NAME(lazy_image->image, IMAGE, descr);
-
-	VkImageViewCreateInfo image_view_create_info = IMAGEVIEW_CREATE_INFO(lazy_image->image, format);
-
-	_VK(vkCreateImageView(qvk.device, &image_view_create_info, NULL, &lazy_image->image_view));
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1) {
-		for(int d = 0; d < qvk.device_count; d++) {
-			image_view_create_info.image = lazy_image->image_local[d];
-			_VK(vkCreateImageView(qvk.device, &image_view_create_info, NULL, &lazy_image->image_view_local[d]));
-		}
-	}
-#endif
-
-	/* attach label to image view */
-	ATTACH_LABEL_VARIABLE_NAME(lazy_image->image_view, IMAGE_VIEW, descr);
-
-	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
-
-	VkImageSubresourceRange subresource_range = {
-		.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-		.baseMipLevel   = 0,
-		.levelCount     = 1,
-		.baseArrayLayer = 0,
-		.layerCount     = 1
-	};
-
-	IMAGE_BARRIER(cmd_buf,
-		.image = lazy_image->image,
-		.subresourceRange = subresource_range,
-		.srcAccessMask = 0,
-		.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-	);
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1) {
-		for(int d = 0; d < qvk.device_count; d++) {
-			set_current_gpu(cmd_buf, d);
-
-			IMAGE_BARRIER(cmd_buf,
-				.image = lazy_image->image_local[d],
-				.subresourceRange = subresource_range,
-				.srcAccessMask = 0,
-				.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout = VK_IMAGE_LAYOUT_GENERAL
-			);
-		}
-
-		set_current_gpu(cmd_buf, ALL_GPUS);
-	}
-#endif
-
-	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
-
-	vkQueueWaitIdle(qvk.queue_graphics);
-
-	return VK_SUCCESS;
-}
-
-VkResult vkpt_prepare_lazy_image(vkpt_lazy_image_t *lazy_image, int w, int h, VkFormat format, const char *descr)
-{
-	if (!lazy_image->image) {
-		VkResult create_res = lazy_image_create(lazy_image, w, h, format, descr);
-		if (create_res != VK_SUCCESS)
-			return create_res;
-	}
-
-	return VK_SUCCESS;
-}
-
-#undef IMAGE_CREATE_INFO
-#undef IMAGEVIEW_CREATE_INFO
-#undef IMAGE_WRITE_DESCRIPTOR_SET
-#undef TEXTURE_WRITE_DESCRIPTOR_SET
-
-VkResult
+enum RIResult_e
 vkpt_destroy_images()
 {
+	struct RIDevice *dev = vkpt_ri_device();
+
 	for(int i = 0; i < NUM_VKPT_IMAGES; i++) {
-		vkDestroyImageView(qvk.device, qvk.images_views[i], NULL);
-		vkDestroyImage    (qvk.device, qvk.images[i],       NULL);
-
-		qvk.images_views[i] = VK_NULL_HANDLE;
-		qvk.images[i]       = VK_NULL_HANDLE;
-
-#ifdef VKPT_DEVICE_GROUPS
-		if (qvk.device_count > 1) {
-			for (int d = 0; d < qvk.device_count; d++)
-			{
-				vkDestroyImageView(qvk.device, qvk.images_views_local[i][d], NULL);
-				vkDestroyImage(qvk.device, qvk.images_local[i][d], NULL);
-				qvk.images_views_local[i][d] = VK_NULL_HANDLE;
-				qvk.images_local[i][d] = VK_NULL_HANDLE;
-			}
-		}
-#endif
-
-		if (mem_images[i])
-		{
-			vkFreeMemory(qvk.device, mem_images[i], NULL);
-			mem_images[i] = VK_NULL_HANDLE;
-		}
+		ri_texture_view_dispose(&qvk.frame_views[i], dev);
+		ri_texture_view_dispose(&qvk.frame_storage_views[i], dev);
+		ri_texture_dispose(&qvk.frame_images[i], dev);
 	}
 
-	destroy_readback_image(&qvk.screenshot_image, &qvk.screenshot_image_memory, &qvk.screenshot_image_memory_size);
-#ifdef VKPT_IMAGE_DUMPS	
-	destroy_readback_image(&qvk.dump_image, &qvk.dump_image_memory, &qvk.dump_image_memory_size);
-#endif
+	ri_texture_dispose(&qvk.screenshot_image, dev);
+	memset(&qvk.screenshot_image, 0, sizeof(qvk.screenshot_image));
 
-	return VK_SUCCESS;
+	return RI_SUCCESS;
 }
 
-VkResult vkpt_destroy_lazy_image(vkpt_lazy_image_t *lazy_image)
+enum RIResult_e vkpt_prepare_lazy_image(vkpt_lazy_image_t *lazy_image, int w, int h, uint32_t format, const char *descr)
 {
-	vkDestroyImageView(qvk.device, lazy_image->image_view, NULL);
-	vkDestroyImage    (qvk.device, lazy_image->image,      NULL);
+	if (!ri_texture_is_empty(&lazy_image->texture))
+		return RI_SUCCESS;
 
-	lazy_image->image_view = VK_NULL_HANDLE;
-	lazy_image->image      = VK_NULL_HANDLE;
-
-#ifdef VKPT_DEVICE_GROUPS
-	if (qvk.device_count > 1) {
-		for (int d = 0; d < qvk.device_count; d++)
-		{
-			vkDestroyImageView(qvk.device, lazy_image->image_view_local[d], NULL);
-			vkDestroyImage(qvk.device, lazy_image->image_local[d], NULL);
-			lazy_image->image_view_local[d] = VK_NULL_HANDLE;
-			lazy_image->image_local[d] = VK_NULL_HANDLE;
-		}
-	}
-#endif
-
-	if (lazy_image->image_mem)
+	if (!create_frame_image(&lazy_image->texture, &lazy_image->view, NULL, format, w, h, descr))
 	{
-		vkFreeMemory(qvk.device, lazy_image->image_mem, NULL);
-		lazy_image->image_mem = VK_NULL_HANDLE;
+		Com_Error(ERR_FATAL, "Failed to allocate GPU memory for screen-space textures!\n");
+		return RI_FAIL;
 	}
 
-	return VK_SUCCESS;
+	struct RICmd *cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+	ri_cmd_texture_barrier(cmd_buf, ri_texture_barrier(&lazy_image->texture,
+		RI_RESOURCE_STATE_UNDEFINED, RI_RESOURCE_STATE_GENERAL, 0, 0));
+	vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics);
+	ri_queue_wait_idle(qvk.queue_graphics, vkpt_ri_device());
+
+	return RI_SUCCESS;
+}
+
+enum RIResult_e vkpt_destroy_lazy_image(vkpt_lazy_image_t *lazy_image)
+{
+	ri_texture_view_dispose(&lazy_image->view, vkpt_ri_device());
+	ri_texture_dispose(&lazy_image->texture, vkpt_ri_device());
+	memset(lazy_image, 0, sizeof(*lazy_image));
+
+	return RI_SUCCESS;
 }
 
 // vim: shiftwidth=4 noexpandtab tabstop=4 cindent

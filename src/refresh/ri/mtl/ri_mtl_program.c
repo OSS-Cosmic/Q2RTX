@@ -1,0 +1,1215 @@
+// Metal backend: programs (MSL libraries + slang reflection), pipeline state
+// caches, shadow resource bindings, push constants and the bindless argument
+// buffer.
+//
+// Binding model (the slangc Metal rule: -target metal -DMETAL plus a
+// reflection-v1 JSON document per source):
+//   * Every non-bindless global is an auto-slotted [[buffer]] / [[texture]] /
+//     [[sampler]] whose index the reflection JSON names. Indices are
+//     module-wide, so one slot table serves the vertex and fragment functions
+//     of a program alike.
+//   * Set 0 is one ParameterBlock, `gBindless`, lowered to a tier-2 argument
+//     buffer of 8-byte entries (MTLResourceID for textures/samplers, gpuAddress
+//     for buffers) laid out in ascending binding order.
+//   * `gPushConstants` is a constant buffer replayed with set*Bytes.
+#include "ri_mtl.h"
+
+#if DEVICE_IMPL_MTL
+
+#include "ri_mtl_internal.h"
+#include "ri_mtl_json.h"
+#include "ri_buffer.h"
+#include "ri_command.h"
+#include "ri_descriptor.h"
+#include "ri_format.h"
+#include "ri_program.h"
+#include "ri_texture.h"
+#include "ri_texture_view.h"
+#include "ri_platform.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Render pipelines put vertex buffers at RI_MTL_VERTEX_BUFFER_BASE and up, so
+// their resource buffers use 0..15. Compute kernels have no vertex buffers and
+// get Metal's full argument table (0..30).
+#define RI_MTL_MAX_RENDER_BUFFER_SLOTS RI_MTL_VERTEX_BUFFER_BASE // 0..15
+#define RI_MTL_MAX_BUFFER_SLOTS 31u                              // 0..30
+#define RI_MTL_MAX_TEXTURE_SLOTS 64u
+#define RI_MTL_MAX_SAMPLER_SLOTS 16u
+#define RI_MTL_MAX_PUSH_BYTES 4096u // set*Bytes limit
+
+// RI_MTL_SLOT_ACCEL shares the buffer index space ([[buffer(n)]]) but binds an
+// acceleration structure (setAccelerationStructure:atBufferIndex:).
+enum RIMTLSlotKind_e {
+  RI_MTL_SLOT_BUFFER,
+  RI_MTL_SLOT_TEXTURE,
+  RI_MTL_SLOT_SAMPLER,
+  RI_MTL_SLOT_ACCEL
+};
+
+struct RIMTLSlot {
+  hash_t hash;
+  char *name;   // owned
+  uint8_t kind; // RIMTLSlotKind_e
+  uint32_t index;
+  bool readWrite;
+};
+
+struct RIMTLPipelineEntry {
+  struct mtlc_render_pipeline_state pso;
+  struct mtlc_depth_stencil_state depthStencil;
+  enum mtlc_primitive_type primitive;
+  enum mtlc_cull_mode cull;
+  enum mtlc_winding winding;
+  enum mtlc_triangle_fill_mode fill;
+  bool depthBias;
+  float biasConstant, biasSlope, biasClamp;
+  bool depthClamp;
+  uint32_t stencilRef;
+};
+
+// The binding state keeps a pointer to the bound entry, so entries are
+// allocated individually: the map may move its slots when it grows.
+struct RIMTLPipelineMapEntry {
+  hash_t key;
+  struct RIMTLPipelineEntry *value; // owned
+};
+
+struct RIMTLProgramState {
+  char *debugName; // owned
+  struct mtlc_function functions[RI_PROGRAM_STAGES_MAX];
+  struct RIMTLSlot *slots; // stb_ds array
+  int32_t pushSlot;
+  uint32_t pushSize;
+  int32_t bindlessSlot;
+  // gBindless member offsets as this program's reflection states them, in
+  // declaration order, checked once against the bindless set's layout.
+  uint32_t *bindlessOffsets; // stb_ds array
+  bool bindlessChecked;
+  uint32_t threads[3];
+  struct RIMTLPipelineMapEntry *pipelines; // stb_ds hash map
+  struct mtlc_compute_pipeline_state compute;
+  bool computeFailed;
+};
+
+struct RIMTLBindlessRange {
+  uint32_t binding;
+  uint32_t offset; // bytes into the argument buffer
+  uint32_t count;
+  uint32_t type;  // VkDescriptorType
+  uint32_t first; // index of element 0 in `objects`
+};
+
+struct RIMTLBindlessState {
+  struct mtlc_buffer argumentBuffer;
+  uint8_t *cpu;
+  uint32_t size;
+  struct RIMTLBindlessRange *ranges; // stb_ds array, ascending binding order
+  uint32_t elementCount;
+  // Per element: the object written there, for residency.
+  void **objects;
+  // The texture a sampled element's view belongs to; null for anything else.
+  void **roots;
+  uint8_t *writable;
+  void **readList;  // stb_ds array
+  void **writeList; // stb_ds array
+  bool listsDirty;
+  uint32_t textureRemovals; // RIMTLResidency::textureRemovals the lists were built at
+};
+
+struct RIMTLBufferSlot {
+  void *obj;
+  uint64_t offset;
+};
+
+// Per-command shadow of what the next draw/dispatch must see bound. Metal
+// binds per encoder, so everything here is replayed whenever an encoder opens.
+struct RIMTLBindingState {
+  struct RIMTLBufferSlot buffers[RI_MTL_MAX_BUFFER_SLOTS];
+  void *accels[RI_MTL_MAX_BUFFER_SLOTS]; // id<MTLAccelerationStructure>, buffer index space
+  void *textures[RI_MTL_MAX_TEXTURE_SLOTS];
+  void *samplers[RI_MTL_MAX_SAMPLER_SLOTS];
+  uint32_t bufferDirty;
+  uint32_t accelDirty;
+  uint32_t accelResidencyEpoch; // encoderEpoch the accel residency was declared for
+  uint64_t textureDirty;
+  uint32_t samplerDirty;
+
+  // Push bytes persist across pipeline changes (as Vulkan push constants do);
+  // the slot they and gBindless land in belongs to the bound program, since
+  // the reflection allocates indices per program.
+  uint8_t push[RI_MTL_MAX_PUSH_BYTES];
+  uint32_t pushSize;
+  bool pushDirty;
+
+  struct RIMTLBindlessState *bindless;
+  bool bindlessDirty;
+  uint32_t residencyEpoch; // encoderEpoch the residency was declared for
+
+  const struct RIMTLPipelineEntry *render;
+  struct RIMTLProgramState *renderProgram;
+  bool renderDirty;
+  struct RIMTLProgramState *computeProgram;
+  bool computeDirty;
+};
+
+static int32_t ri_mtl_push_slot(const struct RIMTLProgramState *p) { return p ? p->pushSlot : -1; }
+static int32_t ri_mtl_bindless_slot(const struct RIMTLProgramState *p) {
+  return p ? p->bindlessSlot : -1;
+}
+
+// metal-c's handle retain/release are plain -retain/-release sends, so any
+// handle type serves for an untyped id.
+static inline void ri_mtl_retain(void *obj) { mtlc_texture_retain(mtlc_texture_from_id(obj)); }
+static inline void ri_mtl_release(void *obj) { mtlc_texture_release(mtlc_texture_from_id(obj)); }
+
+static char *ri_mtl_strdup(const char *s, size_t len) {
+  char *copy = (char *)malloc(len + 1);
+  memcpy(copy, s, len);
+  copy[len] = '\0';
+  return copy;
+}
+
+// =============================================================================
+// Binding state
+// =============================================================================
+
+struct RIMTLBindingState *RIMTL_CreateBindingState(void) {
+  struct RIMTLBindingState *s = (struct RIMTLBindingState *)malloc(sizeof(*s));
+  RIMTL_ResetBindingState(s);
+  return s;
+}
+
+void RIMTL_DestroyBindingState(struct RIMTLBindingState *state) { free(state); }
+
+void RIMTL_ResetBindingState(struct RIMTLBindingState *s) {
+  if (!s)
+    return;
+  memset(s, 0, sizeof(*s));
+  s->residencyEpoch = UINT32_MAX;
+  s->accelResidencyEpoch = UINT32_MAX;
+}
+
+void RIMTL_InvalidateBindings(struct RICmd *cmd) {
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  if (!s)
+    return;
+  s->bufferDirty = 0;
+  s->accelDirty = 0;
+  for (uint32_t i = 0; i < RI_MTL_MAX_BUFFER_SLOTS; ++i) {
+    if (s->buffers[i].obj)
+      s->bufferDirty |= 1u << i;
+    if (s->accels[i])
+      s->accelDirty |= 1u << i;
+  }
+  s->textureDirty = 0;
+  for (uint32_t i = 0; i < RI_MTL_MAX_TEXTURE_SLOTS; ++i)
+    if (s->textures[i])
+      s->textureDirty |= 1ull << i;
+  s->samplerDirty = 0;
+  for (uint32_t i = 0; i < RI_MTL_MAX_SAMPLER_SLOTS; ++i)
+    if (s->samplers[i])
+      s->samplerDirty |= 1u << i;
+  s->pushDirty = s->pushSize > 0;
+  s->bindlessDirty = s->bindless != NULL;
+  s->renderDirty = s->render != NULL;
+  s->computeDirty = s->computeProgram != NULL;
+}
+
+static int ri_mtl_compare_pointers(const void *a, const void *b) {
+  const uintptr_t pa = (uintptr_t) * (void *const *)a;
+  const uintptr_t pb = (uintptr_t) * (void *const *)b;
+  return pa < pb ? -1 : (pa > pb ? 1 : 0);
+}
+
+// Sorts the stb_ds array and drops repeated entries.
+static void ri_mtl_sort_unique(void **list) {
+  const size_t count = arrlenu(list);
+  if (count < 2)
+    return;
+  qsort(list, count, sizeof(void *), ri_mtl_compare_pointers);
+  size_t kept = 1;
+  for (size_t i = 1; i < count; ++i)
+    if (list[i] != list[kept - 1])
+      list[kept++] = list[i];
+  arrsetlen(list, kept);
+}
+
+// What an encoder must declare for the table. Textures in the residency set are
+// left out: RIMTL_ResidencyEncoderList adds back those with a pending or
+// repeated upload.
+static void ri_mtl_bindless_lists(struct RIMTLBindlessState *b,
+                                  const struct RIMTLResidency *residency) {
+  const uint32_t removals = residency ? residency->textureRemovals : 0;
+  if (!b->listsDirty && b->textureRemovals == removals)
+    return;
+  b->textureRemovals = removals;
+  arrsetlen(b->readList, 0);
+  arrsetlen(b->writeList, 0);
+  for (size_t i = 0; i < b->elementCount; ++i) {
+    if (!b->objects[i])
+      continue;
+    if (b->roots[i] && residency && RIMTL_ResidencyContains(residency, b->roots[i]))
+      continue;
+    if (b->writable[i])
+      arrput(b->writeList, b->objects[i]);
+    else
+      arrput(b->readList, b->objects[i]);
+  }
+  ri_mtl_sort_unique(b->readList);
+  ri_mtl_sort_unique(b->writeList);
+  b->listsDirty = false;
+}
+
+#define RI_MTL_RW ((mtlc_uinteger)(MTLC_RESOURCE_USAGE_READ | MTLC_RESOURCE_USAGE_WRITE))
+
+void RIMTL_FlushRenderBindings(struct RICmd *cmd) {
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  struct mtlc_render_command_encoder enc = cmd->mtl.render;
+  if (!s || mtlc_render_command_encoder_is_nil(enc))
+    return;
+  if (s->renderDirty && s->render) {
+    const struct RIMTLPipelineEntry *p = s->render;
+    mtlc_render_command_encoder_set_render_pipeline_state(enc, p->pso);
+    if (!mtlc_depth_stencil_state_is_nil(p->depthStencil))
+      mtlc_render_command_encoder_set_depth_stencil_state(enc, p->depthStencil);
+    mtlc_render_command_encoder_set_cull_mode(enc, p->cull);
+    mtlc_render_command_encoder_set_front_facing_winding(enc, p->winding);
+    mtlc_render_command_encoder_set_triangle_fill_mode(enc, p->fill);
+    if (p->depthBias)
+      mtlc_render_command_encoder_set_depth_bias(enc, p->biasConstant, p->biasSlope, p->biasClamp);
+    else
+      mtlc_render_command_encoder_set_depth_bias(enc, 0.0f, 0.0f, 0.0f);
+    mtlc_render_command_encoder_set_depth_clip_mode(
+        enc, p->depthClamp ? MTLC_DEPTH_CLIP_MODE_CLAMP : MTLC_DEPTH_CLIP_MODE_CLIP);
+    mtlc_render_command_encoder_set_stencil_reference_value(enc, p->stencilRef);
+    cmd->mtl.primitiveType = (uint8_t)p->primitive;
+    s->renderDirty = false;
+  }
+  // Slots past the render budget are compute-only (vertex buffers live there).
+  const uint32_t kRenderMask = (1u << RI_MTL_MAX_RENDER_BUFFER_SLOTS) - 1u;
+  for (uint32_t m = s->bufferDirty & kRenderMask; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctz(m);
+    struct mtlc_buffer b = mtlc_buffer_from_id(s->buffers[i].obj);
+    if (mtlc_buffer_is_nil(b))
+      continue;
+    mtlc_render_command_encoder_set_vertex_buffer(enc, b, s->buffers[i].offset, i);
+    mtlc_render_command_encoder_set_fragment_buffer(enc, b, s->buffers[i].offset, i);
+  }
+  s->bufferDirty = 0;
+  for (uint64_t m = s->textureDirty; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctzll(m);
+    struct mtlc_texture t = mtlc_texture_from_id(s->textures[i]);
+    if (mtlc_texture_is_nil(t))
+      continue;
+    mtlc_render_command_encoder_set_vertex_texture(enc, t, i);
+    mtlc_render_command_encoder_set_fragment_texture(enc, t, i);
+  }
+  s->textureDirty = 0;
+  for (uint32_t m = s->samplerDirty; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctz(m);
+    struct mtlc_sampler_state smp = mtlc_sampler_state_from_id(s->samplers[i]);
+    if (mtlc_sampler_state_is_nil(smp))
+      continue;
+    mtlc_render_command_encoder_set_vertex_sampler_state(enc, smp, i);
+    mtlc_render_command_encoder_set_fragment_sampler_state(enc, smp, i);
+  }
+  s->samplerDirty = 0;
+  const int32_t pushSlot = ri_mtl_push_slot(s->renderProgram);
+  const int32_t bindlessSlot = ri_mtl_bindless_slot(s->renderProgram);
+  if (s->pushDirty && pushSlot >= 0 && s->pushSize) {
+    mtlc_render_command_encoder_set_vertex_bytes(enc, s->push, s->pushSize, (mtlc_uinteger)pushSlot);
+    mtlc_render_command_encoder_set_fragment_bytes(enc, s->push, s->pushSize, (mtlc_uinteger)pushSlot);
+    s->pushDirty = false;
+  }
+  if (s->bindless && bindlessSlot >= 0) {
+    if (s->bindlessDirty) {
+      mtlc_render_command_encoder_set_vertex_buffer(enc, s->bindless->argumentBuffer, 0,
+                                                    (mtlc_uinteger)bindlessSlot);
+      mtlc_render_command_encoder_set_fragment_buffer(enc, s->bindless->argumentBuffer, 0,
+                                                      (mtlc_uinteger)bindlessSlot);
+      s->bindlessDirty = false;
+    }
+    if (s->residencyEpoch != cmd->mtl.encoderEpoch) {
+      struct RIMTLBindlessState *b = s->bindless;
+      struct RIMTLResidency *r = cmd->mtl.device ? cmd->mtl.device->mtl.residency : NULL;
+      ri_mtl_bindless_lists(b, r);
+      const mtlc_uinteger stages = MTLC_RENDER_STAGE_VERTEX | MTLC_RENDER_STAGE_FRAGMENT;
+      if (arrlenu(b->readList) != 0)
+        mtlc_render_command_encoder_use_resources(enc, b->readList, arrlenu(b->readList),
+                                                  MTLC_RESOURCE_USAGE_READ, stages);
+      if (arrlenu(b->writeList) != 0)
+        mtlc_render_command_encoder_use_resources(enc, b->writeList, arrlenu(b->writeList),
+                                                  RI_MTL_RW, stages);
+      void **list = r ? RIMTL_ResidencyEncoderList(r) : NULL;
+      if (arrlenu(list) != 0)
+        mtlc_render_command_encoder_use_resources(enc, list, arrlenu(list),
+                                                  MTLC_RESOURCE_USAGE_READ, stages);
+      s->residencyEpoch = cmd->mtl.encoderEpoch;
+    }
+  }
+}
+
+void RIMTL_FlushComputeBindings(struct RICmd *cmd) {
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  struct mtlc_compute_command_encoder enc = cmd->mtl.compute;
+  if (!s || mtlc_compute_command_encoder_is_nil(enc))
+    return;
+  if (s->computeDirty && s->computeProgram &&
+      !mtlc_compute_pipeline_state_is_nil(s->computeProgram->compute)) {
+    mtlc_compute_command_encoder_set_compute_pipeline_state(enc, s->computeProgram->compute);
+    s->computeDirty = false;
+  }
+  for (uint32_t m = s->bufferDirty; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctz(m);
+    struct mtlc_buffer b = mtlc_buffer_from_id(s->buffers[i].obj);
+    if (mtlc_buffer_is_nil(b))
+      continue;
+    mtlc_compute_command_encoder_set_buffer(enc, b, s->buffers[i].offset, i);
+    // Slots do not say whether the shader writes them: assume it does.
+    if (cmd->mtl.device)
+      RIMTL_ResidencyWritten(cmd->mtl.device, b.obj, true);
+  }
+  s->bufferDirty = 0;
+  for (uint32_t m = s->accelDirty; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctz(m);
+    struct mtlc_acceleration_structure a = mtlc_acceleration_structure_from_id(s->accels[i]);
+    if (!mtlc_acceleration_structure_is_nil(a))
+      mtlc_compute_command_encoder_set_acceleration_structure(enc, a, i);
+  }
+  // A bound TLAS reaches its BLASes by resource ID; declare every live
+  // acceleration structure once per encoder so they are resident.
+  if (s->accelDirty && s->accelResidencyEpoch != cmd->mtl.encoderEpoch) {
+    const struct RIMTLResidency *r = cmd->mtl.device ? cmd->mtl.device->mtl.accelResidency : NULL;
+    if (r && arrlenu(r->objects) != 0)
+      mtlc_compute_command_encoder_use_resources(enc, r->objects, arrlenu(r->objects),
+                                                 MTLC_RESOURCE_USAGE_READ);
+    s->accelResidencyEpoch = cmd->mtl.encoderEpoch;
+  }
+  s->accelDirty = 0;
+  for (uint64_t m = s->textureDirty; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctzll(m);
+    struct mtlc_texture t = mtlc_texture_from_id(s->textures[i]);
+    if (!mtlc_texture_is_nil(t))
+      mtlc_compute_command_encoder_set_texture(enc, t, i);
+  }
+  s->textureDirty = 0;
+  for (uint32_t m = s->samplerDirty; m; m &= m - 1) {
+    const uint32_t i = (uint32_t)__builtin_ctz(m);
+    struct mtlc_sampler_state smp = mtlc_sampler_state_from_id(s->samplers[i]);
+    if (!mtlc_sampler_state_is_nil(smp))
+      mtlc_compute_command_encoder_set_sampler_state(enc, smp, i);
+  }
+  s->samplerDirty = 0;
+  const int32_t pushSlot = ri_mtl_push_slot(s->computeProgram);
+  const int32_t bindlessSlot = ri_mtl_bindless_slot(s->computeProgram);
+  if (s->pushDirty && pushSlot >= 0 && s->pushSize) {
+    mtlc_compute_command_encoder_set_bytes(enc, s->push, s->pushSize, (mtlc_uinteger)pushSlot);
+    s->pushDirty = false;
+  }
+  if (s->bindless && bindlessSlot >= 0) {
+    if (s->bindlessDirty) {
+      mtlc_compute_command_encoder_set_buffer(enc, s->bindless->argumentBuffer, 0,
+                                              (mtlc_uinteger)bindlessSlot);
+      s->bindlessDirty = false;
+    }
+    if (s->residencyEpoch != cmd->mtl.encoderEpoch) {
+      struct RIMTLBindlessState *b = s->bindless;
+      struct RIMTLResidency *r = cmd->mtl.device ? cmd->mtl.device->mtl.residency : NULL;
+      ri_mtl_bindless_lists(b, r);
+      if (arrlenu(b->readList) != 0)
+        mtlc_compute_command_encoder_use_resources(enc, b->readList, arrlenu(b->readList),
+                                                   MTLC_RESOURCE_USAGE_READ);
+      if (arrlenu(b->writeList) != 0)
+        mtlc_compute_command_encoder_use_resources(enc, b->writeList, arrlenu(b->writeList),
+                                                   RI_MTL_RW);
+      void **list = r ? RIMTL_ResidencyEncoderList(r) : NULL;
+      if (arrlenu(list) != 0)
+        mtlc_compute_command_encoder_use_resources(enc, list, arrlenu(list),
+                                                   MTLC_RESOURCE_USAGE_READ);
+      s->residencyEpoch = cmd->mtl.encoderEpoch;
+    }
+  }
+}
+
+// =============================================================================
+// Programs
+// =============================================================================
+
+static bool ri_mtl_span_eq(const char *s, size_t len, const char *text) {
+  return strlen(text) == len && memcmp(s, text, len) == 0;
+}
+
+static bool ri_mtl_has_slot(const struct RIMTLProgramState *p, const char *name, size_t len) {
+  for (size_t i = 0; i < arrlenu(p->slots); ++i)
+    if (ri_mtl_span_eq(name, len, p->slots[i].name))
+      return true;
+  return false;
+}
+
+static bool ri_mtl_parse_reflection(struct RIMTLProgramState *p, const char *json, size_t jsonSize,
+                                    const char *entry, bool wantThreads) {
+  struct RIMTLJsonDoc doc;
+  const struct RIMTLJsonValue *root = ri_mtl_json_parse(&doc, json, jsonSize);
+  if (!root || root->type != RI_MTL_JSON_OBJECT) {
+    ri_mtl_json_free(&doc);
+    return false;
+  }
+  const struct RIMTLJsonValue *params = ri_mtl_json_member(root, "parameters");
+  if (ri_mtl_json_is_array(params)) {
+    for (const struct RIMTLJsonValue *param = params->first; param; param = param->next) {
+      const struct RIMTLJsonValue *name = ri_mtl_json_member(param, "name");
+      const struct RIMTLJsonValue *binding = ri_mtl_json_member(param, "binding");
+      const struct RIMTLJsonValue *type = ri_mtl_json_member(param, "type");
+      if (!ri_mtl_json_is_string(name) || !binding || !type)
+        continue;
+      const struct RIMTLJsonValue *kind = ri_mtl_json_member(binding, "kind");
+      const struct RIMTLJsonValue *index = ri_mtl_json_member(binding, "index");
+      if (!ri_mtl_json_is_string(kind) || !ri_mtl_json_is_uint(index))
+        continue;
+      const char *n = name->str;
+      size_t nLen = name->strLen;
+      const struct RIMTLJsonValue *typeKind = ri_mtl_json_member(type, "kind");
+      const bool isPush = ri_mtl_span_eq(n, nLen, "gPushConstants");
+      const bool isBindless = ri_mtl_span_eq(n, nLen, "gBindless");
+      // Module-wide indices repeat across every entry of a file; first wins.
+      if (ri_mtl_has_slot(p, n, nLen) || (isPush && p->pushSlot >= 0) ||
+          (isBindless && p->bindlessSlot >= 0))
+        continue;
+      if (isPush) {
+        p->pushSlot = (int32_t)index->u32;
+        const struct RIMTLJsonValue *evl = ri_mtl_json_member(type, "elementVarLayout");
+        const struct RIMTLJsonValue *b = ri_mtl_json_member(evl, "binding");
+        const struct RIMTLJsonValue *size = ri_mtl_json_member(b, "size");
+        if (ri_mtl_json_is_uint(size))
+          p->pushSize = size->u32;
+        continue;
+      }
+      if (ri_mtl_json_str_eq(typeKind, "parameterBlock") && isBindless) {
+        p->bindlessSlot = (int32_t)index->u32;
+        const struct RIMTLJsonValue *evl = ri_mtl_json_member(type, "elementVarLayout");
+        const struct RIMTLJsonValue *t = ri_mtl_json_member(evl, "type");
+        const struct RIMTLJsonValue *fields = ri_mtl_json_member(t, "fields");
+        if (ri_mtl_json_is_array(fields))
+          for (const struct RIMTLJsonValue *f = fields->first; f; f = f->next) {
+            const struct RIMTLJsonValue *off =
+                ri_mtl_json_member(ri_mtl_json_member(f, "binding"), "offset");
+            if (ri_mtl_json_is_uint(off))
+              arrput(p->bindlessOffsets, off->u32);
+          }
+        continue;
+      }
+      struct RIMTLSlot slot;
+      memset(&slot, 0, sizeof(slot));
+      // Soma's PerFrame/resource.slang declares the per-frame block as a
+      // one-element StructuredBuffer `gPerFrameBuffer` under METAL (with a
+      // `gPerFrame` property over element 0). The host binds it as
+      // "gPerFrame", so the slot answers to that name.
+      if (ri_mtl_span_eq(n, nLen, "gPerFrameBuffer")) {
+        n = "gPerFrame";
+        nLen = strlen(n);
+      }
+      slot.index = index->u32;
+      const struct RIMTLJsonValue *access = ri_mtl_json_member(type, "access");
+      slot.readWrite = ri_mtl_json_str_eq(access, "readWrite");
+      const struct RIMTLJsonValue *shape = ri_mtl_json_member(type, "baseShape");
+      if (ri_mtl_json_str_eq(kind, "constantBuffer") &&
+          ri_mtl_json_str_eq(shape, "accelerationStructure"))
+        slot.kind = RI_MTL_SLOT_ACCEL;
+      else if (ri_mtl_json_str_eq(kind, "constantBuffer"))
+        slot.kind = RI_MTL_SLOT_BUFFER;
+      else if (ri_mtl_json_str_eq(kind, "shaderResource") ||
+               ri_mtl_json_str_eq(kind, "unorderedAccess"))
+        slot.kind = RI_MTL_SLOT_TEXTURE;
+      else if (ri_mtl_json_str_eq(kind, "samplerState"))
+        slot.kind = RI_MTL_SLOT_SAMPLER;
+      else
+        continue;
+      slot.name = ri_mtl_strdup(n, nLen);
+      slot.hash = hash_data(HASH_INITIAL_VALUE, n, nLen);
+      arrput(p->slots, slot);
+    }
+  }
+  if (wantThreads) {
+    const struct RIMTLJsonValue *eps = ri_mtl_json_member(root, "entryPoints");
+    if (ri_mtl_json_is_array(eps)) {
+      for (const struct RIMTLJsonValue *ep = eps->first; ep; ep = ep->next) {
+        const struct RIMTLJsonValue *name = ri_mtl_json_member(ep, "name");
+        if (!ri_mtl_json_is_string(name) || (entry && !ri_mtl_json_str_eq(name, entry)))
+          continue;
+        const struct RIMTLJsonValue *tg = ri_mtl_json_member(ep, "threadGroupSize");
+        if (ri_mtl_json_is_array(tg) && tg->count == 3) {
+          uint32_t i = 0;
+          for (const struct RIMTLJsonValue *dim = tg->first; dim && i < 3; dim = dim->next, ++i)
+            p->threads[i] = ri_mtl_json_is_uint(dim) ? ri_mtl_max_u32(1u, dim->u32) : 1u;
+        }
+      }
+    }
+  }
+  ri_mtl_json_free(&doc);
+  return true;
+}
+
+// Libraries are cached by source content: several programs load the same
+// .metal file for different stages or variants, and runtime MSL compilation is
+// the expensive part of program creation.
+struct RIMTLLibraryCacheEntry {
+  hash_t key;
+  struct mtlc_library value;
+};
+static pthread_mutex_t gRIMTLLibraryCacheLock = PTHREAD_MUTEX_INITIALIZER;
+static struct RIMTLLibraryCacheEntry *gRIMTLLibraryCache; // stb_ds hash map
+
+static struct mtlc_library ri_mtl_library(struct RIDevice *device, const char *source, size_t size,
+                                          const char *debugName) {
+  const hash_t key = hash_data(HASH_INITIAL_VALUE, source, size);
+  pthread_mutex_lock(&gRIMTLLibraryCacheLock);
+  ptrdiff_t it = hmgeti(gRIMTLLibraryCache, key);
+  if (it >= 0) {
+    struct mtlc_library cached = gRIMTLLibraryCache[it].value;
+    pthread_mutex_unlock(&gRIMTLLibraryCacheLock);
+    return cached;
+  }
+  pthread_mutex_unlock(&gRIMTLLibraryCacheLock);
+
+  void *arp = RI_MTL_POOL_PUSH();
+  struct mtlc_compile_options options = mtlc_compile_options_init();
+  mtlc_compile_options_set_language_version(options, MTLC_LANGUAGE_VERSION_3_1);
+  struct ns_error err = ns_error_from_id(NULL);
+  struct mtlc_library lib = mtlc_device_new_library_with_source(
+      device->mtl.device, ns_string_from_utf8_slice(source, size), options, &err);
+  mtlc_compile_options_release(options);
+  if (mtlc_library_is_nil(lib)) {
+    RI_Error("Graphics", false, "RI MTL: MSL compile failed for '%s': %s",
+             debugName ? debugName : "<program>",
+             ns_error_is_nil(err) ? "unknown error"
+                                  : ns_string_utf8(ns_error_localized_description(err)));
+    RI_MTL_POOL_POP(arp);
+    return lib;
+  }
+  RI_MTL_POOL_POP(arp);
+  pthread_mutex_lock(&gRIMTLLibraryCacheLock);
+  it = hmgeti(gRIMTLLibraryCache, key);
+  if (it >= 0) {
+    // Another thread compiled the same source first: keep its library.
+    mtlc_library_release(lib);
+    lib = gRIMTLLibraryCache[it].value;
+  } else {
+    hmput(gRIMTLLibraryCache, key, lib);
+  }
+  pthread_mutex_unlock(&gRIMTLLibraryCacheLock);
+  return lib;
+}
+
+struct RIMTLProgramState *RIMTL_ProgramCreate(struct RIDevice *device,
+                                              const struct RIMTLProgramStage *stages,
+                                              size_t stageCount, const char *debugName) {
+  struct RIMTLProgramState *state = (struct RIMTLProgramState *)calloc(1, sizeof(*state));
+  const char *programName = debugName ? debugName : "<unnamed program>";
+  state->debugName = ri_mtl_strdup(programName, strlen(programName));
+  state->pushSlot = -1;
+  state->bindlessSlot = -1;
+  state->threads[0] = state->threads[1] = state->threads[2] = 1;
+  void *arp = RI_MTL_POOL_PUSH();
+  for (size_t i = 0; i < stageCount; ++i) {
+    const struct RIMTLProgramStage *st = &stages[i];
+    if (st->stage >= RI_PROGRAM_STAGES_MAX)
+      continue;
+    if (st->stage != RI_PROGRAM_STAGE_VERTEX && st->stage != RI_PROGRAM_STAGE_FRAGMENT &&
+        st->stage != RI_PROGRAM_STAGE_COMPUTE) {
+      RI_Fatal("Graphics",
+               "RI MTL: program '%s' uses a ray-tracing stage, which Metal "
+               "does not support",
+               state->debugName);
+      goto fail;
+    }
+    struct mtlc_library lib = ri_mtl_library(device, st->source, st->sourceSize, debugName);
+    if (mtlc_library_is_nil(lib)) {
+      RI_Fatal("Graphics", "RI MTL: could not build the MSL library for '%s'", state->debugName);
+      goto fail;
+    }
+    // slangc renames entries that collide with MSL reserved names (a literal
+    // `main` becomes `main_0`), so fall back to the suffixed spelling.
+    const char *entry = st->entryPoint && *st->entryPoint ? st->entryPoint : "main";
+    char fn[256];
+    snprintf(fn, sizeof(fn), "%s", entry);
+    state->functions[st->stage] = mtlc_library_new_function(lib, ri_mtl_str(fn));
+    if (mtlc_function_is_nil(state->functions[st->stage])) {
+      snprintf(fn, sizeof(fn), "%s_0", entry);
+      state->functions[st->stage] = mtlc_library_new_function(lib, ri_mtl_str(fn));
+    }
+    if (mtlc_function_is_nil(state->functions[st->stage])) {
+      RI_Fatal("Graphics", "RI MTL: program '%s' has no function '%s'", state->debugName, fn);
+      goto fail;
+    }
+    if (!st->reflectionJson ||
+        !ri_mtl_parse_reflection(state, st->reflectionJson, st->reflectionJsonSize, entry,
+                                 st->stage == RI_PROGRAM_STAGE_COMPUTE)) {
+      RI_Fatal("Graphics", "RI MTL: program '%s' has unusable reflection for '%s'",
+               state->debugName, entry);
+      goto fail;
+    }
+  }
+  {
+    const bool compute = !mtlc_function_is_nil(state->functions[RI_PROGRAM_STAGE_COMPUTE]);
+    const uint32_t bufferLimit = compute ? RI_MTL_MAX_BUFFER_SLOTS : RI_MTL_MAX_RENDER_BUFFER_SLOTS;
+    for (size_t i = 0; i < arrlenu(state->slots); ++i) {
+      const struct RIMTLSlot *s = &state->slots[i];
+      const uint32_t limit = (s->kind == RI_MTL_SLOT_BUFFER || s->kind == RI_MTL_SLOT_ACCEL)
+                                 ? bufferLimit
+                             : s->kind == RI_MTL_SLOT_TEXTURE ? RI_MTL_MAX_TEXTURE_SLOTS
+                                                              : RI_MTL_MAX_SAMPLER_SLOTS;
+      if (s->index >= limit) {
+        RI_Fatal("Graphics",
+                 "RI MTL: program '%s' binds '%s' at slot %u, past the backend's "
+                 "budget of %u",
+                 state->debugName, s->name, s->index, limit);
+        goto fail;
+      }
+    }
+    if (state->pushSlot >= (int32_t)bufferLimit || state->bindlessSlot >= (int32_t)bufferLimit) {
+      RI_Fatal("Graphics",
+               "RI MTL: program '%s' places push constants or gBindless past "
+               "buffer slot %u",
+               state->debugName, bufferLimit);
+      goto fail;
+    }
+  }
+  RI_MTL_POOL_POP(arp);
+  return state;
+
+fail:
+  // Only reached when the host's fatal sink returns.
+  RI_MTL_POOL_POP(arp);
+  RIMTL_ProgramDestroy(device, state);
+  return NULL;
+}
+
+void RIMTL_ProgramDestroy(struct RIDevice *device, struct RIMTLProgramState *p) {
+  (void)device;
+  if (!p)
+    return;
+  for (size_t i = 0; i < RI_PROGRAM_STAGES_MAX; ++i)
+    if (!mtlc_function_is_nil(p->functions[i]))
+      mtlc_function_release(p->functions[i]);
+  for (ptrdiff_t i = 0; i < hmlen(p->pipelines); ++i) {
+    struct RIMTLPipelineEntry *entry = p->pipelines[i].value;
+    if (!mtlc_render_pipeline_state_is_nil(entry->pso))
+      mtlc_render_pipeline_state_release(entry->pso);
+    if (!mtlc_depth_stencil_state_is_nil(entry->depthStencil))
+      mtlc_depth_stencil_state_release(entry->depthStencil);
+    free(entry);
+  }
+  hmfree(p->pipelines);
+  if (!mtlc_compute_pipeline_state_is_nil(p->compute))
+    mtlc_compute_pipeline_state_release(p->compute);
+  for (size_t i = 0; i < arrlenu(p->slots); ++i)
+    free(p->slots[i].name);
+  arrfree(p->slots);
+  arrfree(p->bindlessOffsets);
+  free(p->debugName);
+  free(p);
+}
+
+static struct mtlc_stencil_descriptor ri_mtl_stencil(const struct RIStencilFaceDesc *f) {
+  struct mtlc_stencil_descriptor d = mtlc_stencil_descriptor_init();
+  mtlc_stencil_descriptor_set_stencil_compare_function(d, ri_mtl_RICompareFuncToMTL(f->compareFunc));
+  mtlc_stencil_descriptor_set_stencil_failure_operation(d, ri_mtl_RIStencilOpToMTL(f->failOp));
+  mtlc_stencil_descriptor_set_depth_failure_operation(d, ri_mtl_RIStencilOpToMTL(f->depthFailOp));
+  mtlc_stencil_descriptor_set_depth_stencil_pass_operation(d, ri_mtl_RIStencilOpToMTL(f->passOp));
+  mtlc_stencil_descriptor_set_read_mask(d, f->compareMask);
+  mtlc_stencil_descriptor_set_write_mask(d, f->writeMask);
+  return d;
+}
+
+static bool ri_mtl_build_pipeline(struct RIDevice *device, struct RIMTLProgramState *p,
+                                  const struct RICmd *cmd, const char *debugName,
+                                  const struct RIGraphicsPipelineDesc *desc,
+                                  struct RIMTLPipelineEntry *out) {
+  void *arp = RI_MTL_POOL_PUSH();
+  struct mtlc_render_pipeline_descriptor pd = mtlc_render_pipeline_descriptor_init();
+  mtlc_render_pipeline_descriptor_set_label(pd, ri_mtl_str(debugName ? debugName : p->debugName));
+  mtlc_render_pipeline_descriptor_set_vertex_function(pd, p->functions[RI_PROGRAM_STAGE_VERTEX]);
+  if (!mtlc_function_is_nil(p->functions[RI_PROGRAM_STAGE_FRAGMENT]))
+    mtlc_render_pipeline_descriptor_set_fragment_function(pd,
+                                                          p->functions[RI_PROGRAM_STAGE_FRAGMENT]);
+
+  if (desc->vertexInput.attributeCount) {
+    struct mtlc_vertex_descriptor vd = mtlc_vertex_descriptor_new();
+    struct mtlc_vertex_attribute_descriptor_array attrs = mtlc_vertex_descriptor_attributes(vd);
+    struct mtlc_vertex_buffer_layout_descriptor_array layouts = mtlc_vertex_descriptor_layouts(vd);
+    for (uint32_t i = 0; i < desc->vertexInput.attributeCount; ++i) {
+      const struct RIVertexAttributeDesc *a = &desc->vertexInput.attributes[i];
+      struct mtlc_vertex_attribute_descriptor ad =
+          mtlc_vertex_attribute_descriptor_array_object(attrs, a->location);
+      mtlc_vertex_attribute_descriptor_set_format(ad, RIFormatToMTLVertexFormat(a->format));
+      mtlc_vertex_attribute_descriptor_set_offset(ad, a->offset);
+      mtlc_vertex_attribute_descriptor_set_buffer_index(ad, RI_MTL_VERTEX_BUFFER_BASE + a->binding);
+    }
+    // Metal rejects a buffer layout no attribute reads (Vulkan allows it).
+    uint64_t usedBindings = 0;
+    for (uint32_t i = 0; i < desc->vertexInput.attributeCount; ++i)
+      usedBindings |= 1ull << (desc->vertexInput.attributes[i].binding & 63u);
+    for (uint32_t i = 0; i < desc->vertexInput.bindingCount; ++i) {
+      const struct RIVertexBindingDesc *b = &desc->vertexInput.bindings[i];
+      if (!(usedBindings & (1ull << (b->binding & 63u))))
+        continue;
+      struct mtlc_vertex_buffer_layout_descriptor ld =
+          mtlc_vertex_buffer_layout_descriptor_array_object(layouts,
+                                                            RI_MTL_VERTEX_BUFFER_BASE + b->binding);
+      mtlc_vertex_buffer_layout_descriptor_set_stride(ld, b->stride);
+      mtlc_vertex_buffer_layout_descriptor_set_step_function(
+          ld, ri_mtl_RIVertexInputRateToMTL(b->inputRate));
+      mtlc_vertex_buffer_layout_descriptor_set_step_rate(ld, 1);
+    }
+    mtlc_render_pipeline_descriptor_set_vertex_descriptor(pd, vd);
+  }
+
+  // The pipeline's attachment formats must match the open render pass
+  // exactly, so prefer what beginRendering recorded over the desc.
+  const bool inPass = !mtlc_render_command_encoder_is_nil(cmd->mtl.render);
+  struct mtlc_render_pipeline_color_attachment_descriptor_array colors =
+      mtlc_render_pipeline_descriptor_color_attachments(pd);
+  const uint32_t colorCount =
+      inPass ? cmd->mtl.colorCount
+             : ri_mtl_min_u32(desc->renderTarget.colorCount, RI_MTL_MAX_COLOR_ATTACHMENTS);
+  for (uint32_t i = 0; i < colorCount; ++i) {
+    const enum mtlc_pixel_format fmt = inPass ? (enum mtlc_pixel_format)cmd->mtl.colorFormats[i]
+                                              : RIFormatToMTL(desc->renderTarget.colorFormats[i]);
+    if (fmt == MTLC_PIXEL_FORMAT_INVALID)
+      continue;
+    struct mtlc_render_pipeline_color_attachment_descriptor ca =
+        mtlc_render_pipeline_color_attachment_descriptor_array_object(colors, i);
+    mtlc_render_pipeline_color_attachment_descriptor_set_pixel_format(ca, fmt);
+    const struct RIBlendAttachmentDesc *bl =
+        &desc->blend[i < desc->blendCount ? i : (desc->blendCount ? desc->blendCount - 1 : 0)];
+    const bool haveBlend = desc->blendCount > 0;
+    mtlc_render_pipeline_color_attachment_descriptor_set_blending_enabled(
+        ca, haveBlend && bl->blendEnable);
+    if (haveBlend) {
+      mtlc_render_pipeline_color_attachment_descriptor_set_rgb_blend_factors(
+          ca, ri_mtl_RIBlendFactorToMTL(bl->srcColor), ri_mtl_RIBlendFactorToMTL(bl->dstColor));
+      mtlc_render_pipeline_color_attachment_descriptor_set_alpha_blend_factors(
+          ca, ri_mtl_RIBlendFactorToMTL(bl->srcAlpha), ri_mtl_RIBlendFactorToMTL(bl->dstAlpha));
+      mtlc_render_pipeline_color_attachment_descriptor_set_blend_operations(
+          ca, ri_mtl_RIBlendOpToMTL(bl->colorOp), ri_mtl_RIBlendOpToMTL(bl->alphaOp));
+      mtlc_render_pipeline_color_attachment_descriptor_set_write_mask(
+          ca, ri_mtl_RIColorWriteMaskToMTL(bl->writeMask));
+    }
+  }
+  enum mtlc_pixel_format depthFmt = MTLC_PIXEL_FORMAT_INVALID, stencilFmt = MTLC_PIXEL_FORMAT_INVALID;
+  if (inPass) {
+    depthFmt = (enum mtlc_pixel_format)cmd->mtl.depthFormat;
+    stencilFmt = (enum mtlc_pixel_format)cmd->mtl.stencilFormat;
+  } else {
+    const enum mtlc_pixel_format d = RIFormatToMTL(desc->renderTarget.depthFormat);
+    const enum mtlc_pixel_format s = RIFormatToMTL(desc->renderTarget.stencilFormat);
+    if (RIMTL_FormatHasDepth(d))
+      depthFmt = d;
+    if (RIMTL_FormatHasStencil(d))
+      stencilFmt = d;
+    else if (RIMTL_FormatHasStencil(s))
+      stencilFmt = s;
+  }
+  mtlc_render_pipeline_descriptor_set_depth_attachment_pixel_format(pd, depthFmt);
+  mtlc_render_pipeline_descriptor_set_stencil_attachment_pixel_format(pd, stencilFmt);
+  const uint32_t samples = inPass ? ri_mtl_max_u32(1, cmd->mtl.sampleCount)
+                                  : ri_mtl_max_u32(1, desc->sampleCount);
+  mtlc_render_pipeline_descriptor_set_raster_sample_count(pd, samples);
+  mtlc_render_pipeline_descriptor_set_alpha_to_coverage_enabled(pd, desc->alphaToCoverage);
+  mtlc_render_pipeline_descriptor_set_input_primitive_topology(
+      pd, ri_mtl_RITopologyClassToMTL(desc->topology));
+  // Metal cannot cull both faces; drop rasterization instead, which renders
+  // the same nothing.
+  const bool cullAll = desc->raster.cullMode == RI_CULL_MODE_BOTH;
+  if (cullAll)
+    mtlc_render_pipeline_descriptor_set_rasterization_enabled(pd, false);
+
+  struct ns_error err = ns_error_from_id(NULL);
+  out->pso = mtlc_device_new_render_pipeline_state(device->mtl.device, pd, &err);
+  mtlc_render_pipeline_descriptor_release(pd);
+  if (mtlc_render_pipeline_state_is_nil(out->pso)) {
+    RI_Error("Graphics", false, "RI MTL: render pipeline '%s' failed: %s",
+             debugName ? debugName : p->debugName,
+             ns_error_is_nil(err) ? "unknown error"
+                                  : ns_string_utf8(ns_error_localized_description(err)));
+    RI_MTL_POOL_POP(arp);
+    return false;
+  }
+
+  if (depthFmt != MTLC_PIXEL_FORMAT_INVALID || stencilFmt != MTLC_PIXEL_FORMAT_INVALID) {
+    const struct RIDepthStencilDesc *ds = &desc->depthStencil;
+    struct mtlc_depth_stencil_descriptor dd = mtlc_depth_stencil_descriptor_init();
+    mtlc_depth_stencil_descriptor_set_depth_compare_function(
+        dd, ds->depthTest ? ri_mtl_RICompareFuncToMTL(ds->depthCompare) : MTLC_COMPARE_FUNCTION_ALWAYS);
+    // As in Vulkan, writes only happen when the test is enabled.
+    mtlc_depth_stencil_descriptor_set_depth_write_enabled(dd, ds->depthTest && ds->depthWrite);
+    if (ds->stencilTest && stencilFmt != MTLC_PIXEL_FORMAT_INVALID) {
+      struct mtlc_stencil_descriptor front = ri_mtl_stencil(&ds->front);
+      struct mtlc_stencil_descriptor back = ri_mtl_stencil(&ds->back);
+      mtlc_depth_stencil_descriptor_set_front_face_stencil(dd, front);
+      mtlc_depth_stencil_descriptor_set_back_face_stencil(dd, back);
+      mtlc_stencil_descriptor_release(front);
+      mtlc_stencil_descriptor_release(back);
+    }
+    out->depthStencil = mtlc_device_new_depth_stencil_state(device->mtl.device, dd);
+    mtlc_depth_stencil_descriptor_release(dd);
+  }
+  out->primitive = ri_mtl_RITopologyToMTL(desc->topology);
+  out->cull = cullAll ? MTLC_CULL_MODE_NONE : ri_mtl_RICullModeToMTL(desc->raster.cullMode);
+  out->winding = ri_mtl_RIFrontFaceToMTL(desc->raster.frontFace);
+  out->fill = ri_mtl_RIPolygonModeToMTL(desc->raster.polygonMode);
+  out->depthBias = desc->raster.depthBiasEnable;
+  out->biasConstant = desc->raster.depthBiasConstant;
+  out->biasSlope = desc->raster.depthBiasSlope;
+  out->biasClamp = desc->raster.depthBiasClamp;
+  out->depthClamp = desc->raster.depthClamp;
+  out->stencilRef = desc->depthStencil.stencilReference;
+  RI_MTL_POOL_POP(arp);
+  return true;
+}
+
+void RIMTL_ProgramBindPipeline(struct RIDevice *device, struct RIMTLProgramState *p,
+                               struct RICmd *cmd, hash_t cacheKey, const char *debugName,
+                               const struct RIGraphicsPipelineDesc *desc) {
+  if (!p || !cmd->mtl.binding)
+    return;
+  // Attachment formats come from the open pass, so they join the key.
+  hash_t key = cacheKey;
+  key = hash_data(key, cmd->mtl.colorFormats, sizeof(uint32_t) * cmd->mtl.colorCount);
+  key = hash_u64(hash_u64(hash_u64(key, cmd->mtl.depthFormat), cmd->mtl.stencilFormat),
+                 ((uint64_t)cmd->mtl.colorCount << 8) | cmd->mtl.sampleCount);
+  struct RIMTLPipelineEntry *entry = NULL;
+  const ptrdiff_t it = hmgeti(p->pipelines, key);
+  if (it < 0) {
+    struct RIMTLPipelineEntry built;
+    memset(&built, 0, sizeof(built));
+    built.primitive = MTLC_PRIMITIVE_TYPE_TRIANGLE;
+    built.cull = MTLC_CULL_MODE_NONE;
+    built.winding = MTLC_WINDING_CLOCKWISE;
+    built.fill = MTLC_TRIANGLE_FILL_MODE_FILL;
+    if (!ri_mtl_build_pipeline(device, p, cmd, debugName, desc, &built))
+      return;
+    entry = (struct RIMTLPipelineEntry *)malloc(sizeof(*entry));
+    *entry = built;
+    hmput(p->pipelines, key, entry);
+  } else {
+    entry = p->pipelines[it].value;
+  }
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  s->render = entry;
+  s->renderDirty = true;
+  if (s->renderProgram != p) {
+    // Slot indices move with the program; replay into the new ones.
+    s->renderProgram = p;
+    s->pushDirty = s->pushSize > 0;
+    s->bindlessDirty = s->bindless != NULL;
+  }
+  cmd->mtl.primitiveType = (uint8_t)entry->primitive;
+}
+
+void RIMTL_ProgramBindComputePipeline(struct RIDevice *device, struct RIMTLProgramState *p,
+                                      struct RICmd *cmd, const char *debugName) {
+  if (!p || !cmd->mtl.binding)
+    return;
+  if (mtlc_compute_pipeline_state_is_nil(p->compute) && !p->computeFailed) {
+    void *arp = RI_MTL_POOL_PUSH();
+    struct ns_error err = ns_error_from_id(NULL);
+    p->compute = mtlc_device_new_compute_pipeline_state(device->mtl.device,
+                                                        p->functions[RI_PROGRAM_STAGE_COMPUTE], &err);
+    if (mtlc_compute_pipeline_state_is_nil(p->compute)) {
+      p->computeFailed = true;
+      RI_Error("Graphics", false, "RI MTL: compute pipeline '%s' failed: %s",
+               debugName ? debugName : p->debugName,
+               ns_error_is_nil(err) ? "unknown error"
+                                    : ns_string_utf8(ns_error_localized_description(err)));
+      RI_MTL_POOL_POP(arp);
+      return;
+    }
+    RI_MTL_POOL_POP(arp);
+  }
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  if (s->computeProgram != p) {
+    s->pushDirty = s->pushSize > 0;
+    s->bindlessDirty = s->bindless != NULL;
+  }
+  s->computeProgram = p;
+  s->computeDirty = true;
+  for (int i = 0; i < 3; ++i)
+    cmd->mtl.threadsPerThreadgroup[i] = p->threads[i];
+}
+
+bool RIMTL_ProgramBindDescriptor(struct RIMTLProgramState *p, struct RICmd *cmd, hash_t nameHash,
+                                 const struct RIDescriptor *d) {
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  if (!p || !s)
+    return false;
+  const struct RIMTLSlot *slot = NULL;
+  for (size_t i = 0; i < arrlenu(p->slots); ++i)
+    if (p->slots[i].hash == nameHash) {
+      slot = &p->slots[i];
+      break;
+    }
+  if (!slot)
+    return false;
+  switch (slot->kind) {
+  case RI_MTL_SLOT_BUFFER: {
+    void *buffer = (d->type == RI_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                    d->type == RI_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                       ? d->payload.buffer.mtlBuffer
+                       : NULL;
+    if (!buffer)
+      return true;
+    s->buffers[slot->index].obj = buffer;
+    s->buffers[slot->index].offset = d->payload.buffer.offset;
+    s->bufferDirty |= 1u << slot->index;
+    // Buffers and acceleration structures share one index space, and another
+    // program may have left a structure at this index: it would be replayed
+    // over the buffer when the next encoder opens.
+    s->accels[slot->index] = NULL;
+    s->accelDirty &= ~(1u << slot->index);
+    return true;
+  }
+  case RI_MTL_SLOT_ACCEL:
+    if (d->type != RI_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE || !d->payload.accel.mtlAccel)
+      return true;
+    s->accels[slot->index] = d->payload.accel.mtlAccel;
+    s->accelDirty |= 1u << slot->index;
+    s->buffers[slot->index].obj = NULL;
+    s->bufferDirty &= ~(1u << slot->index);
+    return true;
+  case RI_MTL_SLOT_TEXTURE:
+    if (d->type != RI_DESCRIPTOR_TYPE_SAMPLED_IMAGE && d->type != RI_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+      return true;
+    s->textures[slot->index] = d->payload.texture.mtlTexture;
+    s->textureDirty |= 1ull << slot->index;
+    return true;
+  case RI_MTL_SLOT_SAMPLER:
+    if (d->type != RI_DESCRIPTOR_TYPE_SAMPLER)
+      return true;
+    s->samplers[slot->index] = d->payload.sampler.mtlSampler;
+    s->samplerDirty |= 1u << slot->index;
+    return true;
+  }
+  return false;
+}
+
+void RIMTL_ProgramSetPushConstants(struct RIMTLProgramState *p, struct RICmd *cmd, uint32_t offset,
+                                   uint32_t size, const void *data) {
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  if (!p || !s || !size || p->pushSlot < 0)
+    return;
+  if (offset + size > RI_MTL_MAX_PUSH_BYTES) {
+    RI_Assert(false, "push constants beyond the set*Bytes limit");
+    return;
+  }
+  memcpy(s->push + offset, data, size);
+  // MSL lays the block out naturally (16-byte rounded); hand over at least
+  // that many bytes, zero-padded.
+  const uint32_t reflected = (p->pushSize + 15u) & ~15u;
+  s->pushSize = ri_mtl_max_u32(s->pushSize, ri_mtl_max_u32(reflected, (offset + size + 15u) & ~15u));
+  s->pushDirty = true;
+}
+
+void RIMTL_SetPushConstants(struct RICmd *cmd, struct RIProgram *program, uint32_t offset,
+                            uint32_t size, const void *data) {
+  RIMTL_ProgramSetPushConstants(program->mtl.state, cmd, offset, size, data);
+}
+
+bool RIMTL_ProgramBindBindless(struct RIMTLProgramState *p, struct RICmd *cmd,
+                               struct RIMTLBindlessState *b) {
+  struct RIMTLBindingState *s = cmd->mtl.binding;
+  if (!p || !s || !b)
+    return false;
+  if (p->bindlessSlot < 0)
+    return true; // this program does not read set 0
+  if (!p->bindlessChecked) {
+    p->bindlessChecked = true;
+    bool match = arrlenu(p->bindlessOffsets) == arrlenu(b->ranges);
+    for (size_t i = 0; match && i < arrlenu(b->ranges); ++i)
+      match = p->bindlessOffsets[i] == b->ranges[i].offset;
+    if (!match)
+      RI_Error("Graphics", false,
+               "RI MTL: program '%s' expects a gBindless layout that differs from the "
+               "bindless set (%zu vs %zu members); shader and host bindings are out of "
+               "step",
+               p->debugName, arrlenu(p->bindlessOffsets), arrlenu(b->ranges));
+  }
+  if (s->bindless != b) {
+    s->bindless = b;
+    s->bindlessDirty = true;
+  }
+  return true;
+}
+
+// =============================================================================
+// Bindless argument buffer
+// =============================================================================
+
+// VkDescriptorType values used by the engine's set-0 layout.
+#define RI_VK_SAMPLER 0u
+#define RI_VK_SAMPLED_IMAGE 2u
+#define RI_VK_STORAGE_IMAGE 3u
+#define RI_VK_UNIFORM_BUFFER 6u
+#define RI_VK_STORAGE_BUFFER 7u
+#define RI_VK_ACCELERATION_STRUCTURE 1000150000u
+
+static int ri_mtl_compare_bindless_binding(const void *a, const void *b) {
+  const uint32_t ba = ((const struct RIMTLBindlessBinding *)a)->binding;
+  const uint32_t bb = ((const struct RIMTLBindlessBinding *)b)->binding;
+  return ba < bb ? -1 : (ba > bb ? 1 : 0);
+}
+
+struct RIMTLBindlessState *RIMTL_BindlessCreate(struct RIDevice *device,
+                                                const struct RIMTLBindlessBinding *bindings,
+                                                size_t count) {
+  struct RIMTLBindlessState *state = (struct RIMTLBindlessState *)calloc(1, sizeof(*state));
+  state->listsDirty = true;
+  struct RIMTLBindlessBinding *sorted =
+      count ? (struct RIMTLBindlessBinding *)malloc(count * sizeof(*sorted)) : NULL;
+  if (count) {
+    memcpy(sorted, bindings, count * sizeof(*sorted));
+    qsort(sorted, count, sizeof(*sorted), ri_mtl_compare_bindless_binding);
+  }
+  uint32_t offset = 0, elements = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const struct RIMTLBindlessBinding *b = &sorted[i];
+    // Ray-tracing members are compiled out of the Metal shaders.
+    if (b->descriptorType == RI_VK_ACCELERATION_STRUCTURE)
+      continue;
+    const uint32_t n = ri_mtl_max_u32(1u, b->descriptorCount);
+    const struct RIMTLBindlessRange range = {b->binding, offset, n, b->descriptorType, elements};
+    arrput(state->ranges, range);
+    offset += n * 8u;
+    elements += n;
+  }
+  free(sorted);
+  state->size = ri_mtl_max_u32(offset, 16u);
+  state->elementCount = elements;
+  state->objects = (void **)calloc(elements ? elements : 1, sizeof(void *));
+  state->roots = (void **)calloc(elements ? elements : 1, sizeof(void *));
+  state->writable = (uint8_t *)calloc(elements ? elements : 1, sizeof(uint8_t));
+  void *arp = RI_MTL_POOL_PUSH();
+  state->argumentBuffer =
+      mtlc_device_new_buffer(device->mtl.device, state->size, MTLC_RESOURCE_STORAGE_MODE_SHARED);
+  if (mtlc_buffer_is_nil(state->argumentBuffer)) {
+    RI_Error("Graphics", false, "RI MTL: could not allocate the %u-byte bindless argument buffer",
+             state->size);
+    RI_MTL_POOL_POP(arp);
+    RIMTL_BindlessDestroy(device, state);
+    return NULL;
+  }
+  mtlc_buffer_set_label(state->argumentBuffer, ri_mtl_str("RI bindless argument buffer"));
+  state->cpu = (uint8_t *)mtlc_buffer_contents(state->argumentBuffer);
+  memset(state->cpu, 0, state->size);
+  RI_Info("Graphics", "RI MTL: bindless argument buffer %u bytes, %zu members", state->size,
+          arrlenu(state->ranges));
+  RI_MTL_POOL_POP(arp);
+  return state;
+}
+
+void RIMTL_BindlessDestroy(struct RIDevice *device, struct RIMTLBindlessState *state) {
+  (void)device;
+  if (!state)
+    return;
+  for (uint32_t i = 0; i < state->elementCount; ++i)
+    if (state->objects[i])
+      ri_mtl_release(state->objects[i]);
+  if (!mtlc_buffer_is_nil(state->argumentBuffer))
+    mtlc_buffer_release(state->argumentBuffer);
+  arrfree(state->ranges);
+  arrfree(state->readList);
+  arrfree(state->writeList);
+  free(state->objects);
+  free(state->roots);
+  free(state->writable);
+  free(state);
+}
+
+bool RIMTL_BindlessWrite(struct RIDevice *device, struct RIMTLBindlessState *state, uint32_t binding,
+                         uint32_t arrayElement, const struct RIDescriptor *d, bool validateOnly) {
+  if (!state)
+    return false;
+  const struct RIMTLBindlessRange *range = NULL;
+  for (size_t i = 0; i < arrlenu(state->ranges); ++i)
+    if (state->ranges[i].binding == binding) {
+      range = &state->ranges[i];
+      break;
+    }
+  if (!range || arrayElement >= range->count)
+    return false;
+  uint64_t value = 0;
+  void *object = NULL;
+  void *root = NULL;
+  bool writable = false;
+  if (!ri_descriptor_is_empty(d)) {
+    switch (range->type) {
+    case RI_VK_SAMPLED_IMAGE:
+    case RI_VK_STORAGE_IMAGE: {
+      if (d->type != RI_DESCRIPTOR_TYPE_SAMPLED_IMAGE && d->type != RI_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+        return false;
+      object = d->payload.texture.mtlTexture;
+      if (!object)
+        return false;
+      if (!validateOnly)
+        value = mtlc_texture_gpu_resource_id(mtlc_texture_from_id(object)).impl;
+      writable = range->type == RI_VK_STORAGE_IMAGE;
+      if (!validateOnly && !writable) {
+        root = object;
+        for (struct mtlc_texture parent = mtlc_texture_parent_texture(mtlc_texture_from_id(root));
+             !mtlc_texture_is_nil(parent); parent = mtlc_texture_parent_texture(parent))
+          root = parent.obj;
+        RIMTL_ResidencyAddressed(device, root);
+      }
+      break;
+    }
+    case RI_VK_SAMPLER: {
+      if (d->type != RI_DESCRIPTOR_TYPE_SAMPLER || !d->payload.sampler.mtlSampler)
+        return false;
+      if (!validateOnly)
+        value = mtlc_sampler_state_gpu_resource_id(
+                    mtlc_sampler_state_from_id(d->payload.sampler.mtlSampler))
+                    .impl;
+      break; // samplers need no residency
+    }
+    case RI_VK_UNIFORM_BUFFER:
+    case RI_VK_STORAGE_BUFFER: {
+      if ((d->type != RI_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+           d->type != RI_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
+          !d->payload.buffer.mtlBuffer || !d->payload.buffer.mtlGpuAddress)
+        return false;
+      object = d->payload.buffer.mtlBuffer;
+      value = d->payload.buffer.mtlGpuAddress + d->payload.buffer.offset;
+      writable = range->type == RI_VK_STORAGE_BUFFER;
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  if (validateOnly)
+    return true;
+  memcpy(state->cpu + range->offset + (size_t)arrayElement * 8u, &value, sizeof(value));
+  const uint32_t idx = range->first + arrayElement;
+  if (state->objects[idx] != object || state->writable[idx] != (uint8_t)writable) {
+    // The set owns a reference to everything it names. Host code may free
+    // a texture before retiring its bindless slot -- harmless on Vulkan, but
+    // useResources would touch the dead object here.
+    if (object != state->objects[idx]) {
+      if (object)
+        ri_mtl_retain(object);
+      if (state->objects[idx])
+        ri_mtl_release(state->objects[idx]);
+    }
+    state->objects[idx] = object;
+    state->roots[idx] = root;
+    state->writable[idx] = (uint8_t)writable;
+    state->listsDirty = true;
+  }
+  return true;
+}
+
+#endif // DEVICE_IMPL_MTL
